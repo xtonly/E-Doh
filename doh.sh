@@ -1,14 +1,14 @@
 cat << 'EOF' > /usr/local/bin/doh
 #!/usr/bin/env bash
 # ==============================================================================
-# Project   : E-Doh Manager (v4.0 Release - Custom Menu & Blackhole Hardened)
+# Project   : E-Doh Manager (v4.0.1 Release - Production Hardened)
 # Repo      : https://github.com/xtonly/E-Doh
 # Features  : Dual-Column TUI | Active DNS View | Custom DoH/DoT/DoQ | Rollback
-# Usage     : doh | doh --auto [global|tw|apac|eu|na|cn] [--restart-docker]
+# Usage     : doh | doh --auto [global|tw|tw_pure|apac|eu|na|cn] [--restart-docker]
 #             doh --changeip | doh --route-isp | doh --test | doh --audit | doh --purge
 # ==============================================================================
 
-VERSION="4.0"
+VERSION="4.0.1"
 GH_REPO="xtonly/E-Doh"
 GH_BRANCH="main"
 SCRIPT_PATH="/usr/local/bin/doh"
@@ -55,6 +55,9 @@ CACHED_V6_STATE=""
 IP_CACHE_TS=0
 TX_PREV_ENGINE="none"
 TX_DISABLED_RESOLVED=0
+TX_HAD_CONF=0
+TX_HAD_STATE=0
+TX_HAD_SERVICE=0
 
 show_help() {
     cat << HELP_EOF
@@ -62,14 +65,14 @@ E-Doh Manager v${VERSION} - 本地加密 DNS (DoH/DoT/DoQ) 与网络路由管理
 
 用法 (Usage):
   doh                                      打开交互式双栏管理面板
-  doh --auto [region] [--restart-docker]   静默部署 DoH (region: global|tw|apac|eu|na|cn)
+  doh --auto [region] [--restart-docker]   静默部署 DoH (region: global|tw|tw_pure|apac|eu|na|cn)
                                            注: 默认不强杀重启 Docker，需加 --restart-docker 显式授权
   doh --native-dot                         启用系统原生 systemd-resolved DoT (853 急救模式)
   doh --route-isp                          挂载并开机固化 TW 内网换 IP 静态路由
   doh --changeip                           触发 TW 家宽 API 换 IP 并同步刷新状态
   doh --test                               查看当前生效 DNS 明细并实测双栈解析
   doh --audit                              扫描 Docker / 配置文件 / 外部 53 端口泄漏
-  doh --purge                              100% 零残留彻底卸载 (含删除 doh 脚本本身)
+  doh --purge                              100% 零残留彻底卸载 (含删除 doh；若已接管 Docker DNS 将自动重启 Docker)
   doh -v, --version                        显示当前版本
   doh -h, --help                           显示本帮助信息
 HELP_EOF
@@ -152,6 +155,7 @@ get_yaml_list() {
     local key="$1" file="$2"
     [ -f "$file" ] || return 0
     awk -v k="$key" '
+        /^[[:space:]]*#/ { next }
         $0 ~ ("^" k ":") { f=1; next }
         /^[^[:space:]-]/ { f=0 }
         f && /^[[:space:]]*-/ {
@@ -161,6 +165,20 @@ get_yaml_list() {
             if ($0 != "") print
         }
     ' "$file" 2>/dev/null
+}
+
+extract_dns_host() {
+    local raw="$1" s
+    s="${raw#https://}"; s="${s#http://}"; s="${s#tls://}"; s="${s#quic://}"; s="${s#h3://}"; s="${s#sdns://}"
+    s="${s%%/*}"
+    s="${s%%\?*}"
+    if [[ "$s" == \[*\]* ]]; then
+        s="${s#\[}"
+        s="${s%%\]*}"
+    else
+        s="${s%%:*}"
+    fi
+    echo "$s"
 }
 
 short_dns_host() {
@@ -238,9 +256,9 @@ get_wan_info() {
     local line gw="" dev="" src=""
     local virt_re='dev (tun|tap|wg|utun|docker|br-|veth|tailscale|clash|mihomo|sing|meta|warp|cfwarp)'
     local bad_re='^(unreachable|prohibit|blackhole|throw)[[:space:]]'
-    line=$(ip -4 route show table main default 2>/dev/null | grep -vE "$bad_re" | grep -vE "$virt_re" | grep 'dev ' | head -n1)
+    line=$(ip -4 route show table main default 2>/dev/null | grep -vE "$bad_re" | grep -ivE "$virt_re" | grep 'dev ' | head -n1)
     if [ -z "$line" ]; then
-        line=$(ip -4 route show table all default 2>/dev/null | grep -vE "$bad_re" | grep -vE "$virt_re" | grep 'dev ' | head -n1)
+        line=$(ip -4 route show table all default 2>/dev/null | grep -vE "$bad_re" | grep -ivE "$virt_re" | grep 'dev ' | head -n1)
     fi
     if [ -n "$line" ]; then
         gw=$(echo "$line" | awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}')
@@ -322,17 +340,24 @@ invalidate_ip_cache() {
 validate_upstream_format() {
     local url="$1"
     [ -z "$url" ] && return 1
-    echo "$url" | grep -qE '[[:space:]"'"'"'\\]' && return 1
-    echo "$url" | grep -qE '^(https|tls|quic|h3|sdns)://.+'
+    case "$url" in
+        *[[:space:]]*|*\"*|*\'*|*\\*|*\;*|*\|*|*\&*|*\$*|*\`*|*\<*|*\>*|*\(*|*\)*|*\{*|*\}*)
+            return 1
+            ;;
+    esac
+    echo "$url" | grep -qE '^(https|tls|quic|h3|sdns)://[^[:space:]]+'
 }
 
 probe_doh_alive() {
-    local url="$1" b_ip="${2:-}" hostport host port rip="" res_arg=() out code size ctype json_ep=""
+    local url="$1" b_ip="${2:-}" hostport host port rip="" res_arg=() out code size ctype json_ep="" query_sep="?"
     hostport="${url#https://}"
     hostport="${hostport%%/*}"
+    hostport="${hostport%%\?*}"
     host="${hostport%%:*}"
     port="${hostport##*:}"
     [ "$port" = "$hostport" ] && port="443"
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    [[ "$url" == *"?"* ]] && query_sep="&"
 
     if ! is_ipv4 "$host"; then
         case "$b_ip" in
@@ -349,7 +374,7 @@ probe_doh_alive() {
     out=$(curl -4 --noproxy "*" -s -o /dev/null "${res_arg[@]}" --connect-timeout 1.5 --max-time 2.5 \
         -H "accept: application/dns-message" \
         -w "%{http_code} %{size_download} %{content_type}" \
-        "${url}?dns=${Q_WIRE}" 2>/dev/null | tr -d '\000')
+        "${url}${query_sep}dns=${Q_WIRE}" 2>/dev/null | tr -d '\000')
     read -r code size ctype <<< "$out"
     [ "$code" = "200" ] || return 1
     [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -ge 12 ] || return 1
@@ -368,19 +393,21 @@ probe_upstream_alive() {
             local hostport host port target_ip=""
             hostport="${url#tls://}"
             hostport="${hostport%%/*}"
+            hostport="${hostport%%\?*}"
             host="${hostport%%:*}"
             port="${hostport##*:}"
             [ "$port" = "$hostport" ] && port="853"
+            [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
             if is_ipv4 "$host"; then
                 target_ip="$host"
             else
                 target_ip=$(doh_lookup_ip "$host" || true)
             fi
-            [ -n "$target_ip" ] || return 1
+            is_ipv4 "$target_ip" || return 1
             if command -v timeout >/dev/null 2>&1; then
-                timeout 2 bash -c "exec 3<>/dev/tcp/${target_ip}/${port}" 2>/dev/null
+                timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$target_ip" "$port" 2>/dev/null
             else
-                bash -c "exec 3<>/dev/tcp/${target_ip}/${port}" 2>/dev/null
+                bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$target_ip" "$port" 2>/dev/null
             fi
             ;;
         quic://*|h3://*|sdns://*)
@@ -417,11 +444,17 @@ pick_best_bootstrap() {
 }
 
 fetch_remote_script() {
-    local target="$1" url fetch_url host rip res_arg=()
+    local target="$1" url fetch_url host rip res_arg=() dns_ok=0
     for url in "${RAW_URLS[@]}"; do
         host=$(echo "$url" | awk -F/ '{print $3}')
         res_arg=()
-        if ! getent ahostsv4 "$host" >/dev/null 2>&1; then
+        dns_ok=0
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 2 getent ahostsv4 "$host" >/dev/null 2>&1 && dns_ok=1
+        else
+            getent ahostsv4 "$host" >/dev/null 2>&1 && dns_ok=1
+        fi
+        if [ "$dns_ok" -eq 0 ]; then
             rip=$(doh_lookup_ip "$host" || true)
             [ -n "$rip" ] && res_arg=(--resolve "${host}:443:${rip}")
         fi
@@ -478,12 +511,12 @@ bootstrap_self() {
 
 pause_return() {
     echo ""
-    safe_read "按回车键返回主菜单 / Press Enter to return..." _pause_dummy
+    safe_read "按回车键返回主菜单 / Press Enter to return..." _pause_dummy || true
 }
 
 pause_submenu() {
     echo ""
-    safe_read "按回车键返回上一级菜单 / Press Enter to go back..." _pause_dummy
+    safe_read "按回车键返回上一级菜单 / Press Enter to go back..." _pause_dummy || true
 }
 
 save_orig_resolv() {
@@ -518,36 +551,105 @@ backup_configs() {
 # ==============================================================================
 # 通用本地 DNS 解析冒烟测试与防断网事务快照/回滚引擎
 # ==============================================================================
+wait_dns_port() {
+    local target_ip="${1:-127.0.0.1}" ip_re i
+    ip_re="${target_ip//./\\.}"
+    for i in 1 2 3 4 5 6 7 8; do
+        if ss -tuln 2>/dev/null | awk -v ire="$ip_re" '$5 ~ ("^(" ire "|0\\.0\\.0\\.0|\\*)(%[^:]+)?:53$")' | grep -q .; then
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
+query_dns_a() {
+    local target_dns="${1:-127.0.0.1}" domain="${2:-example.com}" tout="${3:-3}"
+    local target_re="${target_dns//./\\.}" res=""
+
+    if command -v dig >/dev/null 2>&1; then
+        res=$(dig +short "+time=${tout}" +tries=1 @"${target_dns}" "$domain" A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+        if [ -n "$res" ]; then
+            echo "$res"
+            return 0
+        fi
+        return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        res=$(python3 - "$target_dns" "$domain" "$tout" << 'PY_DNS' 2>/dev/null
+import socket, struct, sys
+
+srv, dom, tout = sys.argv[1], sys.argv[2].strip('.'), float(sys.argv[3])
+labels = b''.join(bytes([len(p)]) + p.encode('ascii') for p in dom.split('.') if p) + b'\x00'
+q = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + labels + b'\x00\x01\x00\x01'
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(tout)
+s.sendto(q, (srv, 53))
+data, _ = s.recvfrom(1024)
+assert len(data) >= 12 and data[0:2] == b'\x12\x34' and (data[2] & 0x80) and (data[3] & 0x0f) == 0
+
+qdcount, ancount = struct.unpack('!HH', data[4:8])
+assert ancount >= 1
+
+def skip_name(buf, off):
+    while off < len(buf):
+        ln = buf[off]
+        if ln == 0:
+            return off + 1
+        if (ln & 0xc0) == 0xc0:
+            return off + 2
+        off += 1 + ln
+    return len(buf)
+
+pos = 12
+for _ in range(qdcount):
+    pos = skip_name(data, pos) + 4
+
+for _ in range(ancount):
+    pos = skip_name(data, pos)
+    if pos + 10 > len(data):
+        break
+    rtype, rclass, _, rdlen = struct.unpack('!HHIH', data[pos:pos + 10])
+    pos += 10
+    if rtype == 1 and rclass == 1 and rdlen == 4 and pos + 4 <= len(data):
+        print(socket.inet_ntoa(data[pos:pos + 4]))
+        sys.exit(0)
+    pos += rdlen
+sys.exit(1)
+PY_DNS
+        )
+        if [ -n "$res" ]; then
+            echo "$res"
+            return 0
+        fi
+        return 1
+    elif command -v nslookup >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            res=$(timeout "$tout" nslookup "$domain" "${target_dns}" 2>/dev/null \
+                | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$target_re"'$/) {print $i; exit}}')
+        else
+            res=$(nslookup "$domain" "${target_dns}" 2>/dev/null \
+                | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$target_re"'$/) {print $i; exit}}')
+        fi
+        if [ -n "$res" ]; then
+            echo "$res"
+            return 0
+        fi
+        return 1
+    fi
+    return 2
+}
+
 verify_dns_server() {
-    local target_dns="${1:-127.0.0.1}" attempt res=""
+    local target_dns="${1:-127.0.0.1}" attempt rc=0
     local target_re="${target_dns//./\\.}"
 
     for attempt in 1 2; do
-        res=""
-        if command -v dig >/dev/null 2>&1; then
-            res=$(dig +short +time=3 +tries=1 @"${target_dns}" example.com A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
-            [ -n "$res" ] && return 0
-        elif command -v python3 >/dev/null 2>&1; then
-            python3 - "$target_dns" << 'PY_DNS' >/dev/null 2>&1 && return 0
-import socket, sys
-srv = sys.argv[1]
-q = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(3.0)
-s.sendto(q, (srv, 53))
-data, _ = s.recvfrom(512)
-assert len(data) >= 12 and data[0:2] == b'\x12\x34' and (data[2] & 0x80) and (data[3] & 0x0f) == 0 and int.from_bytes(data[6:8], 'big') >= 1
-PY_DNS
-        elif command -v nslookup >/dev/null 2>&1; then
-            if command -v timeout >/dev/null 2>&1; then
-                res=$(timeout 3 nslookup example.com "${target_dns}" 2>/dev/null \
-                    | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$target_re"'$/) {print $i; exit}}')
-            else
-                res=$(nslookup example.com "${target_dns}" 2>/dev/null \
-                    | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$target_re"'$/) {print $i; exit}}')
-            fi
-            [ -n "$res" ] && return 0
-        else
+        rc=0
+        query_dns_a "$target_dns" "example.com" 3 >/dev/null || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            return 0
+        elif [ "$rc" -eq 2 ]; then
             ss -tuln 2>/dev/null | awk -v tre="$target_re" '$5 ~ ("^" tre "(%[^:]+)?:53$")' | grep -q . && return 0
         fi
         [ "$attempt" -eq 1 ] && sleep 1
@@ -599,6 +701,13 @@ FB_RES
 snapshot_prev_state() {
     TX_PREV_ENGINE=$(detect_engine_mode)
     TX_DISABLED_RESOLVED=0
+    TX_HAD_CONF=0
+    TX_HAD_STATE=0
+    TX_HAD_SERVICE=0
+    [ -f "$CONF_FILE" ] && TX_HAD_CONF=1
+    [ -f "$STATE_FILE" ] && TX_HAD_STATE=1
+    [ -f "$SERVICE_FILE" ] && TX_HAD_SERVICE=1
+
     rm -rf "$ROLLBACK_DIR"
     mkdir -p "$ROLLBACK_DIR"
 
@@ -612,6 +721,9 @@ commit_tx_state() {
     rm -rf "$ROLLBACK_DIR"
     TX_PREV_ENGINE="none"
     TX_DISABLED_RESOLVED=0
+    TX_HAD_CONF=0
+    TX_HAD_STATE=0
+    TX_HAD_SERVICE=0
 }
 
 rollback_prev_state() {
@@ -619,9 +731,14 @@ rollback_prev_state() {
 
     if [ -f "${ROLLBACK_DIR}/config.yaml" ]; then
         cp -f "${ROLLBACK_DIR}/config.yaml" "$CONF_FILE"
+    elif [ "$TX_HAD_CONF" -eq 0 ]; then
+        rm -f "$CONF_FILE"
     fi
+
     if [ -f "${ROLLBACK_DIR}/profile.state" ]; then
         cp -f "${ROLLBACK_DIR}/profile.state" "$STATE_FILE"
+    elif [ "$TX_HAD_STATE" -eq 0 ]; then
+        rm -f "$STATE_FILE"
     fi
 
     case "$TX_PREV_ENGINE" in
@@ -642,21 +759,32 @@ rollback_prev_state() {
             ;;
         dot)
             systemctl stop easy-doh 2>/dev/null || true
+            systemctl disable easy-doh 2>/dev/null || true
+            if [ "$TX_HAD_SERVICE" -eq 0 ]; then
+                rm -f "$SERVICE_FILE"
+                systemctl daemon-reload
+            fi
             rm -f /etc/systemd/resolved.conf.d/99-easy-doh.conf
             if [ -f "${ROLLBACK_DIR}/99-native-dot.conf" ]; then
                 mkdir -p /etc/systemd/resolved.conf.d
                 cp -f "${ROLLBACK_DIR}/99-native-dot.conf" /etc/systemd/resolved.conf.d/99-native-dot.conf
             fi
             systemctl restart systemd-resolved 2>/dev/null || true
-            sleep 1
+            wait_dns_port "127.0.0.53" || sleep 1
             echo -e "${GREEN}  -> [回滚成功] 已恢复至原先运行的 Native DoT 模式！${PLAIN}"
             ensure_safe_resolv_fallback
             ;;
         *)
             systemctl stop easy-doh 2>/dev/null || true
+            systemctl disable easy-doh 2>/dev/null || true
+            if [ "$TX_HAD_SERVICE" -eq 0 ]; then
+                rm -f "$SERVICE_FILE"
+                systemctl daemon-reload
+            fi
             if [ "${TX_DISABLED_RESOLVED:-0}" -eq 1 ]; then
                 rm -f /etc/systemd/resolved.conf.d/99-easy-doh.conf
                 systemctl restart systemd-resolved 2>/dev/null || true
+                wait_dns_port "127.0.0.53" || sleep 1
             fi
             ensure_safe_resolv_fallback
             ;;
@@ -713,12 +841,18 @@ install_binary() {
             "https://api.github.com/repos/AdguardTeam/dnsproxy/releases/latest" 2>/dev/null \
             | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9.]+"' | head -n1 | grep -oE 'v[0-9.]+')
     fi
-    [ -z "$ver" ] && ver="$FALLBACK_DNSPROXY_VER"
 
-    if [ "$check_update" -eq 1 ] && [ -n "$cur_ver" ] && [ "$cur_ver" = "$ver" ]; then
-        echo -e "${GREEN}  -> 当前 dnsproxy 内核已是最新版本 (${cur_ver})，无需重复下载！${PLAIN}"
-        return 0
+    if [ "$check_update" -eq 1 ] && [ -n "$cur_ver" ]; then
+        if [ -z "$ver" ]; then
+            echo -e "${RED}[Error] 获取 GitHub 最新版本失败，已跳过更新以防反向降级！${PLAIN}"
+            return 1
+        fi
+        if ! version_gt "$ver" "$cur_ver"; then
+            echo -e "${GREEN}  -> 当前 dnsproxy 内核 (${cur_ver}) 已不低于远端版本 (${ver})，无需更新！${PLAIN}"
+            return 0
+        fi
     fi
+    [ -z "$ver" ] && ver="$FALLBACK_DNSPROXY_VER"
 
     if ! getent ahostsv4 objects.githubusercontent.com >/dev/null 2>&1; then
         obj_ip=$(doh_lookup_ip "objects.githubusercontent.com" || true)
@@ -869,15 +1003,15 @@ write_doh_config() {
             group_label="Custom"
             pref_boot="94.140.14.140"
             if ! validate_upstream_format "$custom_u1"; then
-                echo -e "${RED}[Error] 主上游格式非法: '${custom_u1}' (需以 https:// / tls:// / quic:// / h3:// / sdns:// 开头)${PLAIN}"
+                echo -e "${RED}[Error] 上游 1 格式非法: '${custom_u1}' (需以 https:// / tls:// / quic:// / h3:// / sdns:// 开头)${PLAIN}"
                 return 1
             fi
             if [ -n "$custom_u2" ] && ! validate_upstream_format "$custom_u2"; then
-                echo -e "${RED}[Error] 备上游格式非法: '${custom_u2}'${PLAIN}"
+                echo -e "${RED}[Error] 上游 2 格式非法: '${custom_u2}'${PLAIN}"
                 return 1
             fi
-            candidates=("Primary|${custom_u1}")
-            [ -n "$custom_u2" ] && candidates+=("Backup|${custom_u2}")
+            candidates=("Upstream-1|${custom_u1}")
+            [ -n "$custom_u2" ] && candidates+=("Upstream-2|${custom_u2}")
             ;;
         *)
             group_label="Global"
@@ -1008,8 +1142,8 @@ BAD_RE='^(unreachable|prohibit|blackhole|throw)[[:space:]]'
 
 case "\${1:-start}" in
     start)
-        line=\$(ip -4 route show table main default 2>/dev/null | grep -vE "\$BAD_RE" | grep -vE "\$VIRT_RE" | grep 'dev ' | head -n1)
-        [ -z "\$line" ] && line=\$(ip -4 route show table all default 2>/dev/null | grep -vE "\$BAD_RE" | grep -vE "\$VIRT_RE" | grep 'dev ' | head -n1)
+        line=\$(ip -4 route show table main default 2>/dev/null | grep -vE "\$BAD_RE" | grep -ivE "\$VIRT_RE" | grep 'dev ' | head -n1)
+        [ -z "\$line" ] && line=\$(ip -4 route show table all default 2>/dev/null | grep -vE "\$BAD_RE" | grep -ivE "\$VIRT_RE" | grep 'dev ' | head -n1)
         gw=\$(echo "\$line" | awk '{for(i=1;i<=NF;i++) if(\$i=="via") {print \$(i+1); exit}}')
         dev=\$(echo "\$line" | awk '{for(i=1;i<=NF;i++) if(\$i=="dev") {print \$(i+1); exit}}')
         gw="\${gw:-\$FALLBACK_GW}"
@@ -1084,8 +1218,9 @@ trigger_isp_changeip() {
     echo -e "${DIV_THIN}"
 
     enable_isp_route || return 1
-    local old_ip new_ip="" resp="" hit_api="" ec=0 aip
+    local old_ip old_ip_valid=0 new_ip="" resp="" hit_api="" ec=0 aip round=0
     old_ip=$(get_public_ipv4 0)
+    is_public_ipv4 "$old_ip" && old_ip_valid=1
     echo -e "  更换前公网 IPv4 : ${YELLOW}${old_ip}${PLAIN}"
 
     for aip in "${ISP_API_IPS[@]}"; do
@@ -1109,16 +1244,22 @@ trigger_isp_changeip() {
     echo -ne "${CYAN}  -> 等待重拨分配新公网 IP "
 
     local ip_changed=0
-    for _ in 1 2 3 4 5 6 7 8; do
+    for round in 1 2 3 4 5 6 7 8; do
         echo -n "."
         sleep 2
         new_ip=$(get_public_ipv4 1)
-        if [ "$new_ip" != "获取超时" ] && [ "$new_ip" != "$old_ip" ]; then
-            ip_changed=1
+        if [ "$old_ip_valid" -eq 1 ]; then
+            if is_public_ipv4 "$new_ip" && [ "$new_ip" != "$old_ip" ]; then
+                ip_changed=1
+                break
+            fi
+        elif [ "$round" -ge 3 ] && is_public_ipv4 "$new_ip"; then
             break
         fi
     done
     echo -e "${PLAIN}"
+
+    [ -x "$ROUTE_HELPER" ] && "$ROUTE_HELPER" start 2>/dev/null || true
 
     if systemctl is-active --quiet easy-doh; then
         systemctl restart easy-doh 2>/dev/null || true
@@ -1128,8 +1269,10 @@ trigger_isp_changeip() {
     refresh_ip_cache 1
     [ "$CACHED_PUB_V4" != "获取超时" ] && new_ip="$CACHED_PUB_V4"
 
-    if [ "$ip_changed" -eq 1 ] || { [ "$new_ip" != "获取超时" ] && [ "$new_ip" != "$old_ip" ]; }; then
+    if [ "$old_ip_valid" -eq 1 ] && { [ "$ip_changed" -eq 1 ] || { is_public_ipv4 "$new_ip" && [ "$new_ip" != "$old_ip" ]; }; }; then
         echo -e "  ${GREEN}[OK] 换 IP 成功 : ${YELLOW}${old_ip}${PLAIN} -> ${GREEN}${new_ip}${PLAIN}"
+    elif [ "$old_ip_valid" -eq 0 ] && is_public_ipv4 "$new_ip"; then
+        echo -e "  ${GREEN}[OK] 重拨后公网 IP : ${GREEN}${new_ip}${PLAIN} (更换前 IP 获取超时，已为您刷新最新 IP)"
     else
         echo -e "  当前公网 IPv4   : ${CYAN}${new_ip}${PLAIN} (若处于商家冷却期内 IP 可能不变)"
     fi
@@ -1157,7 +1300,7 @@ manage_isp_changeip() {
         dev="${gw_dev##*|}"
         cur_rt=$(ip -4 route show 100.100.101.101/32 2>/dev/null | head -n1)
 
-        if echo "$cur_rt" | grep -qE 'dev (tun|tap|wg|utun|clash|mihomo|sing)'; then
+        if echo "$cur_rt" | grep -qiE 'dev (tun|tap|wg|utun|clash|mihomo|sing)'; then
             rt_display="${RED}${cur_rt} [误入代理隧道 -> 请按 1 修复]${PLAIN}"
         elif echo "$cur_rt" | grep -qE '(via |dev )'; then
             rt_display="${GREEN}${cur_rt} [已保护]${PLAIN}"
@@ -1179,7 +1322,7 @@ manage_isp_changeip() {
         echo -e "  ${GREEN}[0]${PLAIN} 返回主菜单 (Back)"
         echo -e "${DIV_BOLD}"
         local r_opt
-        safe_read "请选择操作编号 / Select option [0-4]: " r_opt
+        safe_read "请选择操作编号 / Select option [0-4]: " r_opt || return 0
         r_opt=$(echo "$r_opt" | tr -d '[:space:]')
         [ -z "$r_opt" ] && continue
 
@@ -1303,7 +1446,16 @@ fix_docker_dns() {
 
     if [ -f "$CONF_FILE" ] && ! grep -Fq "\"${dip}\"" "$CONF_FILE"; then
         cp -f "$CONF_FILE" "${CONF_FILE}.dk_bak"
-        sed -i "/^listen-addrs:/a \  - \"${dip}\"" "$CONF_FILE"
+        if awk -v dip="$dip" '
+            { print }
+            /^listen-addrs:/ && !done { print "  - \"" dip "\""; done=1 }
+        ' "${CONF_FILE}.dk_bak" > "${CONF_FILE}.dk_tmp" && [ -s "${CONF_FILE}.dk_tmp" ]; then
+            mv -f "${CONF_FILE}.dk_tmp" "$CONF_FILE"
+        else
+            rm -f "${CONF_FILE}.dk_tmp" "${CONF_FILE}.dk_bak"
+            echo -e "${RED}[Error] 写入 Docker 网桥监听 IP (${dip}) 到 config.yaml 失败！${PLAIN}"
+            return 1
+        fi
         systemctl restart easy-doh
         sleep 1
         if ! systemctl is-active --quiet easy-doh; then
@@ -1369,19 +1521,25 @@ PY_EOF
     if [ "$need_restart" -eq 1 ]; then
         if [ "$silent_mode" -eq 1 ]; then
             if [ "$auto_restart_dk" -eq 1 ]; then
-                systemctl restart docker
-                systemctl restart easy-doh
-                echo -e "${GREEN}  -> Docker 容器 DNS 通道已打通 (${dip}:53 -> DoH)！${PLAIN}"
+                if systemctl restart docker && systemctl restart easy-doh; then
+                    echo -e "${GREEN}  -> Docker 容器 DNS 通道已打通 (${dip}:53 -> DoH)！${PLAIN}"
+                else
+                    echo -e "${RED}[Error] 重启 Docker 或 easy-doh 失败，请执行 systemctl status docker 排查！${PLAIN}"
+                    return 1
+                fi
             else
                 echo -e "${YELLOW}  -> [安全提示] 已写入 ${DOCKER_DAEMON}，静默模式默认不强杀重启容器。${PLAIN}"
                 echo -e "${YELLOW}     请择机执行: systemctl restart docker && systemctl restart easy-doh${PLAIN}"
             fi
         else
-            safe_read "  -> 是否立即重启 Docker 使容器生效？(会重启运行中容器) [Y/n]: " reload_dk
+            safe_read "  -> 是否立即重启 Docker 使容器生效？(会重启运行中容器) [Y/n]: " reload_dk || reload_dk="n"
             if [[ ! "$reload_dk" =~ ^[Nn]$ ]]; then
-                systemctl restart docker
-                systemctl restart easy-doh
-                echo -e "${GREEN}  -> Docker 容器 DNS 通道已打通 (${dip}:53 -> DoH)！${PLAIN}"
+                if systemctl restart docker && systemctl restart easy-doh; then
+                    echo -e "${GREEN}  -> Docker 容器 DNS 通道已打通 (${dip}:53 -> DoH)！${PLAIN}"
+                else
+                    echo -e "${RED}[Error] 重启 Docker 或 easy-doh 失败，请执行 systemctl status docker 排查！${PLAIN}"
+                    return 1
+                fi
             else
                 echo -e "${YELLOW}  -> 已跳过立即重启，稍后请手动执行 systemctl restart docker。${PLAIN}"
             fi
@@ -1457,7 +1615,7 @@ PY_CLEAN
         if [ "$modified" -eq 1 ] && command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker; then
             if [ "$prompt_restart" -eq 1 ]; then
                 local r_dk="y"
-                safe_read "  -> 已从 Docker 移除 ${dip}，是否立即重启 Docker 恢复容器解析？[Y/n]: " r_dk
+                safe_read "  -> 已从 Docker 移除 ${dip}，是否立即重启 Docker 恢复容器解析？[Y/n]: " r_dk || r_dk="n"
                 [[ ! "$r_dk" =~ ^[Nn]$ ]] && systemctl restart docker 2>/dev/null || true
             else
                 systemctl restart docker 2>/dev/null || true
@@ -1467,6 +1625,7 @@ PY_CLEAN
 }
 
 enable_native_dot() {
+    local prompt_dk="${1:-0}"
     echo -e "\n${DIV_BOLD}"
     echo -e " ${CYAN}启用系统原生 DoT 模式 / Native systemd-resolved DoT (Port 853)${PLAIN}"
     echo -e "${DIV_THIN}"
@@ -1477,8 +1636,10 @@ enable_native_dot() {
     fi
 
     backup_configs
-    local had_easy_conf=0
+    local had_easy_conf=0 was_res_active=0 was_res_enabled=0
     [ -f /etc/systemd/resolved.conf.d/99-easy-doh.conf ] && had_easy_conf=1
+    systemctl is-active --quiet systemd-resolved && was_res_active=1
+    systemctl is-enabled --quiet systemd-resolved 2>/dev/null && was_res_enabled=1
 
     echo -e "${CYAN}  -> 正在启动 systemd-resolved DoT (853) 并进行真实解析冒烟测试...${PLAIN}"
     rm -f /etc/systemd/resolved.conf.d/99-easy-doh.conf
@@ -1493,7 +1654,7 @@ Cache=yes
 DOT_EOF
     systemctl enable --now systemd-resolved >/dev/null 2>&1 || true
     systemctl restart systemd-resolved 2>/dev/null || true
-    sleep 1
+    wait_dns_port "127.0.0.53" || sleep 1
 
     if ! systemctl is-active --quiet systemd-resolved || ! verify_dns_server "127.0.0.53"; then
         echo -e "${RED}[Error] 原生 DoT (127.0.0.53 -> 853 端口) 启动或解析冒烟失败 (可能机房封锁了 853 端口)！${PLAIN}"
@@ -1505,14 +1666,21 @@ DOT_EOF
 DNSStubListener=no
 RES_EOF
         fi
-        systemctl restart systemd-resolved 2>/dev/null || true
+        if [ "$was_res_enabled" -eq 0 ]; then
+            systemctl disable systemd-resolved >/dev/null 2>&1 || true
+        fi
+        if [ "$was_res_active" -eq 0 ]; then
+            systemctl stop systemd-resolved >/dev/null 2>&1 || true
+        else
+            systemctl restart systemd-resolved 2>/dev/null || true
+        fi
         return 1
     fi
 
     systemctl stop easy-doh 2>/dev/null || true
     systemctl disable easy-doh 2>/dev/null || true
     rm -f "$SYSCTL_FILE"
-    revert_docker_dns 1
+    revert_docker_dns "$prompt_dk"
 
     mkdir -p "$WORK_DIR"
     echo "Native DoT (853 TLS)" > "$STATE_FILE"
@@ -1611,7 +1779,7 @@ deploy_doh_wizard() {
         echo -e "  ${GREEN}[0]${PLAIN} 返回主菜单   (Back)"
         echo -e "${DIV_BOLD}"
         local up_opt mode=""
-        safe_read "请选择策略编号 / Select strategy [0-6]: " up_opt
+        safe_read "请选择策略编号 / Select strategy [0-6]: " up_opt || return 0
         up_opt=$(echo "$up_opt" | tr -d '[:space:]')
         [ -z "$up_opt" ] && continue
 
@@ -1650,7 +1818,7 @@ custom_doh_wizard() {
         echo -e "  上游策略 Upstream  : ${CYAN}${cur_up}${PLAIN}"
         print_active_dns_panel "$eng_mode"
         echo -e "${DIV_THIN}"
-        echo -e "  ${GREEN}[1]${PLAIN} 手动输入主/备加密 DNS (https:// | tls:// | quic:// | h3://)"
+        echo -e "  ${GREEN}[1]${PLAIN} 手动输入上游 1 / 上游 2 (负载均衡: https:// | tls:// | quic:// | h3://)"
         echo -e "  ${GREEN}[2]${PLAIN} 纯台湾本土组合 (TW Pure) : 仅 HiNet + TWNIC，零海外分流"
         echo -e "  ${GREEN}[0]${PLAIN} 返回主菜单 (Back)"
         echo -e "${DIV_THIN}"
@@ -1659,7 +1827,7 @@ custom_doh_wizard() {
         echo -e "  ${GRAY}示例 DoQ : quic://unfiltered.adguard-dns.com:853${PLAIN}"
         echo -e "${DIV_BOLD}"
         local c_opt c1="" c2=""
-        safe_read "请选择操作编号 / Select option [0-2]: " c_opt
+        safe_read "请选择操作编号 / Select option [0-2]: " c_opt || return 0
         c_opt=$(echo "$c_opt" | tr -d '[:space:]')
         [ -z "$c_opt" ] && continue
 
@@ -1667,7 +1835,7 @@ custom_doh_wizard() {
             0) return 0 ;;
             1)
                 echo ""
-                safe_read "  请输入主加密 DNS (留空取消): " c1
+                safe_read "  请输入上游 1 加密 DNS (留空取消): " c1 || return 0
                 c1=$(echo "$c1" | tr -d '[:space:]')
                 if [ -z "$c1" ]; then
                     echo -e "  ${YELLOW}[Info] 输入为空，已取消自定义配置。${PLAIN}"
@@ -1675,14 +1843,14 @@ custom_doh_wizard() {
                     continue
                 fi
                 if ! validate_upstream_format "$c1"; then
-                    echo -e "  ${RED}[Warn] 格式非法！需以 https:// / tls:// / quic:// / h3:// / sdns:// 开头且不含空格/引号。${PLAIN}"
+                    echo -e "  ${RED}[Warn] 格式非法！需以 https:// / tls:// / quic:// / h3:// / sdns:// 开头且不含特殊字符。${PLAIN}"
                     sleep 2
                     continue
                 fi
-                safe_read "  请输入备加密 DNS (留空则仅用主上游，或输入地址): " c2
+                safe_read "  请输入上游 2 加密 DNS (负载均衡，留空则仅用单个上游): " c2 || return 0
                 c2=$(echo "$c2" | tr -d '[:space:]')
                 if [ -n "$c2" ] && ! validate_upstream_format "$c2"; then
-                    echo -e "  ${RED}[Warn] 备用地址格式非法！${PLAIN}"
+                    echo -e "  ${RED}[Warn] 上游 2 地址格式非法！${PLAIN}"
                     sleep 2
                     continue
                 fi
@@ -1736,6 +1904,7 @@ benchmark_global_upstreams() {
     for item in "${nodes[@]}"; do
         idx=$((idx + 1))
         (
+            trap - INT TERM
             IFS='|' read -r name url desc <<< "$item"
             local host rip res_arg=()
             host=$(echo "$url" | awk -F/ '{print $3}')
@@ -1795,18 +1964,21 @@ show_active_dns_detail() {
     echo -e "  系统 /etc/resolv.conf : ${CYAN}${sys_ns:-无}${PLAIN}"
 
     if systemctl is-active --quiet easy-doh && [ -f "$CONF_FILE" ]; then
-        local u host resolved_ip boot_list
+        local u host resolved_ip="" boot_list
         boot_list=$(get_yaml_list "bootstrap" "$CONF_FILE" | while IFS= read -r b; do short_dns_host "$b"; done | paste -sd ", " -)
         echo -e "  Bootstrap 底座 IP     : ${GREEN}${boot_list:-默认}${PLAIN}"
         echo -e "  生效 DoH/DoT 上游列表 :"
         while IFS= read -r u; do
             [ -z "$u" ] && continue
-            host=$(short_dns_host "$u")
-            host="${host%%:*}"
+            host=$(extract_dns_host "$u")
             if is_ipv4 "$host"; then
                 printf "    - ${GREEN}%-44s${PLAIN} ${GRAY}[纯 IP]${PLAIN}\n" "$u"
             else
-                resolved_ip=$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | head -n1)
+                if command -v timeout >/dev/null 2>&1; then
+                    resolved_ip=$(timeout 2 getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | head -n1)
+                else
+                    resolved_ip=$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | head -n1)
+                fi
                 if [ -n "$resolved_ip" ]; then
                     printf "    - ${GREEN}%-44s${PLAIN} ${GRAY}[IP: %s]${PLAIN}\n" "$u" "$resolved_ip"
                 else
@@ -1853,23 +2025,15 @@ test_all_dns() {
     done
 
     if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker; then
-        local dip d_res="" dip_re
+        local dip d_res="" d_rc=0 dip_re
         dip=$(get_docker_ip)
         if [ -n "$dip" ]; then
             dip_re="${dip//./\\.}"
-            if command -v dig >/dev/null 2>&1; then
-                d_res=$(dig +short +time=2 +tries=1 @"${dip}" google.com A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
-            elif command -v nslookup >/dev/null 2>&1; then
-                if command -v timeout >/dev/null 2>&1; then
-                    d_res=$(timeout 2 nslookup google.com "${dip}" 2>/dev/null \
-                        | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$dip_re"'$/) {print $i; exit}}')
-                else
-                    d_res=$(nslookup google.com "${dip}" 2>/dev/null \
-                        | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$dip_re"'$/) {print $i; exit}}')
-                fi
-            fi
-            if [ -n "$d_res" ]; then
+            d_res=$(query_dns_a "$dip" "google.com" 2) || d_rc=$?
+            if [ "$d_rc" -eq 0 ] && [ -n "$d_res" ]; then
                 printf "  ${GREEN}[OK]${PLAIN}  %-14s | %-15s | @%s:53\n" "Docker Bridge" "$d_res" "$dip"
+            elif [ "$d_rc" -eq 2 ] && ss -tuln 2>/dev/null | awk -v dre="$dip_re" '$5 ~ ("^(" dre "|0\\.0\\.0\\.0|\\*)(%[^:]+)?:53$")' | grep -q .; then
+                printf "  ${GREEN}[OK]${PLAIN}  %-14s | %-15s | @%s:53\n" "Docker Bridge" "Listening" "$dip"
             elif grep -Fq "\"${dip}\"" "$DOCKER_DAEMON" 2>/dev/null; then
                 printf "  ${RED}[ERR]${PLAIN} %-14s | Bridge DNS Unreachable (@%s:53)\n" "Docker Bridge" "$dip"
             fi
@@ -1912,7 +2076,7 @@ audit_leaks() {
     if [ -z "$hits" ]; then
         echo -e "     ${GREEN}[OK] 未发现写死明文公共 53 DNS 的配置文件！${PLAIN}"
     else
-        echo -e "${hits}" | cut -c1-70 | sed 's/^/     /'
+        printf '%s\n' "$hits" | cut -c1-70 | sed 's/^/     /'
     fi
 
     echo -e "\n ${YELLOW}[3] 实时外部 53 端口连接抓捕 (Live Outbound Port 53 Sockets):${PLAIN}"
@@ -1924,7 +2088,7 @@ audit_leaks() {
     if [ -z "$live_53" ]; then
         echo -e "     ${GREEN}[OK] 完美！当前没有任何进程向公网 53 端口发起连接。${PLAIN}"
     else
-        echo -e "${RED}${live_53}${PLAIN}" | sed 's/^/     /'
+        printf '%b%s%b\n' "$RED" "$live_53" "$PLAIN" | sed 's/^/     /'
     fi
     echo -e "${DIV_BOLD}"
 }
@@ -1951,7 +2115,7 @@ show_live_logs() {
         local hist_logs
         hist_logs=$(journalctl -u easy-doh -n 30 --no-pager 2>/dev/null || true)
         if [ -n "$hist_logs" ]; then
-            echo "$hist_logs"
+            printf '%s\n' "$hist_logs"
         else
             echo -e "  ${GRAY}(暂无 easy-doh 历史日志记录)${PLAIN}"
         fi
@@ -1965,11 +2129,17 @@ toggle_resolv_lock() {
         return 0
     fi
     if lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
-        chattr -i /etc/resolv.conf 2>/dev/null || true
-        echo -e "\n${YELLOW}[OK] 已解锁 /etc/resolv.conf，现在可手动编辑该文件。${PLAIN}"
+        if chattr -i /etc/resolv.conf 2>/dev/null; then
+            echo -e "\n${YELLOW}[OK] 已解锁 /etc/resolv.conf，现在可手动编辑该文件。${PLAIN}"
+        else
+            echo -e "\n${RED}[Warn] 解锁 /etc/resolv.conf 失败，当前文件系统或容器可能不支持 chattr。${PLAIN}"
+        fi
     else
-        chattr +i /etc/resolv.conf 2>/dev/null || true
-        echo -e "\n${GREEN}[OK] 已开启 /etc/resolv.conf 防篡改锁定 (+i)！${PLAIN}"
+        if chattr +i /etc/resolv.conf 2>/dev/null; then
+            echo -e "\n${GREEN}[OK] 已开启 /etc/resolv.conf 防篡改锁定 (+i)！${PLAIN}"
+        else
+            echo -e "\n${YELLOW}[Warn] 当前文件系统或容器环境不支持 chattr +i 锁定，请留意系统服务覆写风险。${PLAIN}"
+        fi
     fi
 }
 
@@ -1990,7 +2160,7 @@ update_self_and_core() {
         echo -e "  ${GREEN}[0]${PLAIN} 返回主菜单 (Back)"
         echo -e "${DIV_BOLD}"
         local u_opt
-        safe_read "请选择更新项 / Select option [0-3]: " u_opt
+        safe_read "请选择更新项 / Select option [0-3]: " u_opt || return 0
         u_opt=$(echo "$u_opt" | tr -d '[:space:]')
         [ -z "$u_opt" ] && continue
 
@@ -2031,7 +2201,7 @@ update_self_and_core() {
                         remote_ver=$(grep -m1 '^VERSION=' "${SCRIPT_PATH}.new" | cut -d'"' -f2)
                         if [ -n "$remote_ver" ] && ! version_gt "$remote_ver" "$VERSION"; then
                             echo -e "${YELLOW}  -> 远端版本 (v${remote_ver}) 不高于当前版本 (v${VERSION})，可能是 CDN 缓存未刷新或已是最新。${PLAIN}"
-                            safe_read "  -> 是否仍要覆盖安装？[y/N]: " force_ov
+                            safe_read "  -> 是否仍要覆盖安装？[y/N]: " force_ov || force_ov="n"
                             if [[ ! "$force_ov" =~ ^[Yy]$ ]]; then
                                 rm -f "${SCRIPT_PATH}.new"
                                 echo -e "${GRAY}  -> 已保留当前脚本版本 (v${VERSION})。${PLAIN}"
@@ -2042,7 +2212,7 @@ update_self_and_core() {
                         mv -f "${SCRIPT_PATH}.new" "$SCRIPT_PATH"
                         chmod +x "$SCRIPT_PATH"
                         echo -e "${GREEN}  -> 脚本已更新 (v${VERSION} -> v${remote_ver:-latest})！按回车重载新面板...${PLAIN}"
-                        safe_read "" _reload_dummy
+                        safe_read "" _reload_dummy || true
                         if [ -r /dev/tty ]; then
                             exec "$SCRIPT_PATH" </dev/tty
                         else
@@ -2083,7 +2253,7 @@ restore_backup_wizard() {
     done
     echo -e "  ${GREEN}[0]${PLAIN} 取消返回"
     echo -e "${DIV_BOLD}"
-    safe_read "请选择要恢复的备份编号 [0-${idx}]: " pick
+    safe_read "请选择要恢复的备份编号 [0-${idx}]: " pick || return 0
     pick=$(echo "$pick" | tr -d '[:space:]')
     if ! [[ "$pick" =~ ^[0-9]+$ ]] || [ "$pick" -lt 1 ] || [ "$pick" -gt "$idx" ]; then
         echo -e "  ${GRAY}已取消恢复。${PLAIN}"
@@ -2091,19 +2261,28 @@ restore_backup_wizard() {
     fi
 
     chosen="${baks[$((pick - 1))]}"
-    safe_read "  确认从 $(basename "$chosen") 恢复配置文件吗？[y/N]: " confirm_r
+    safe_read "  确认从 $(basename "$chosen") 恢复配置文件吗？[y/N]: " confirm_r || return 0
     [[ ! "$confirm_r" =~ ^[Yy]$ ]] && return 0
 
     chattr -i /etc/resolv.conf 2>/dev/null || true
     if tar --unlink-first -xzf "$chosen" -C / 2>/dev/null || tar -xzf "$chosen" -C / 2>/dev/null; then
-        if [ -f "$CONF_FILE" ] && grep -q 'nameserver[[:space:]]*127\.0\.0\.1' /etc/resolv.conf 2>/dev/null; then
+        if [ -f "$CONF_FILE" ] && grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)' /etc/resolv.conf 2>/dev/null; then
+            systemctl enable easy-doh >/dev/null 2>&1 || true
             systemctl restart easy-doh 2>/dev/null || true
-            sleep 1
-        elif systemctl is-active --quiet easy-doh; then
-            systemctl restart easy-doh 2>/dev/null || true
+            wait_dns_port "127.0.0.1" || sleep 1
+        else
+            systemctl stop easy-doh 2>/dev/null || true
+            systemctl disable easy-doh 2>/dev/null || true
+            rm -f /etc/systemd/resolved.conf.d/99-easy-doh.conf
+            if { [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf 2>/dev/null | grep -q 'systemd/resolve'; } \
+                || grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' /etc/resolv.conf 2>/dev/null; then
+                systemctl restart systemd-resolved 2>/dev/null || true
+                wait_dns_port "127.0.0.53" || sleep 1
+            fi
         fi
         systemctl is-active --quiet docker && systemctl restart docker 2>/dev/null || true
         ensure_safe_resolv_fallback
+        invalidate_ip_cache
         echo -e "${GREEN}  [OK] 已成功从 $(basename "$chosen") 恢复配置并校验 DNS 可用性！${PLAIN}"
     else
         echo -e "${RED}  [Error] 解压备份文件失败！${PLAIN}"
@@ -2145,7 +2324,11 @@ purge_core() {
         rm -f /etc/resolv.conf
         ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
     fi
-    systemctl is-enabled --quiet systemd-resolved 2>/dev/null && systemctl restart systemd-resolved 2>/dev/null || true
+    if systemctl is-enabled --quiet systemd-resolved 2>/dev/null \
+        || { [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf 2>/dev/null | grep -q 'systemd/resolve'; }; then
+        systemctl restart systemd-resolved 2>/dev/null || true
+        wait_dns_port "127.0.0.53" || sleep 1
+    fi
     ensure_safe_resolv_fallback
 
     echo -e "${CYAN}[3/4] 清理 Docker 网桥注入规则与防火墙策略...${PLAIN}"
@@ -2175,9 +2358,11 @@ uninstall_all() {
         echo -e "  ${YELLOW}[2]${PLAIN} 卸载服务 + 还原 DNS + ${RED}清空所有备份/路由/内核${PLAIN} (保留 doh 命令)"
         echo -e "  ${RED}[3]${PLAIN} 100% 零残留彻底抹除 (${RED}连同 /usr/local/bin/doh 一起自毁删除${PLAIN})"
         echo -e "  ${GREEN}[0]${PLAIN} 返回主菜单 (Back)"
+        echo -e "${DIV_THIN}"
+        echo -e "  ${GRAY}注: 若已启用 Docker 网桥 DNS 保护，卸载选项 [2]/[3] 会自动重启 Docker。${PLAIN}"
         echo -e "${DIV_BOLD}"
         local u_mode confirm_yn
-        safe_read "请选择操作编号 / Select option [0-3]: " u_mode
+        safe_read "请选择操作编号 / Select option [0-3]: " u_mode || return 0
         u_mode=$(echo "$u_mode" | tr -d '[:space:]')
         [ -z "$u_mode" ] && continue
 
@@ -2185,7 +2370,7 @@ uninstall_all() {
             0) return 0 ;;
             1) restore_backup_wizard; pause_submenu ;;
             2)
-                safe_read "  确认卸载服务并清空所有备份与路由吗？[y/N]: " confirm_yn
+                safe_read "  确认卸载服务并清空所有备份与路由吗？[y/N]: " confirm_yn || confirm_yn="n"
                 if [[ "$confirm_yn" =~ ^[Yy]$ ]]; then
                     purge_core 0
                     pause_submenu
@@ -2195,7 +2380,7 @@ uninstall_all() {
                 fi
                 ;;
             3)
-                safe_read "  确认 100% 零残留彻底抹除 (含删除 doh 脚本本身) 吗？[y/N]: " confirm_yn
+                safe_read "  确认 100% 零残留彻底抹除 (含删除 doh 脚本本身) 吗？[y/N]: " confirm_yn || confirm_yn="n"
                 if [[ "$confirm_yn" =~ ^[Yy]$ ]]; then
                     purge_core 1
                 else
@@ -2344,7 +2529,7 @@ render_menu() {
     local b_rt="${GRAY}未启用${PLAIN}"
     local rt_line
     rt_line=$(ip -4 route show 100.100.101.101/32 2>/dev/null | head -n1)
-    if echo "$rt_line" | grep -qE 'dev (tun|tap|wg|utun|clash|mihomo|sing)'; then
+    if echo "$rt_line" | grep -qiE 'dev (tun|tap|wg|utun|clash|mihomo|sing)'; then
         b_rt="${RED}误入隧道${PLAIN}"
     elif echo "$rt_line" | grep -qE '(via |dev )'; then
         b_rt="${GREEN}已挂载${PLAIN}"
@@ -2396,7 +2581,7 @@ case "${1:-}" in
         exit $?
         ;;
     --native-dot)
-        enable_native_dot
+        enable_native_dot 0
         exit $?
         ;;
     --route-isp)
@@ -2432,7 +2617,7 @@ bootstrap_self "$@"
 
 while true; do
     render_menu
-    safe_read "请输入选项编号 / Select option [0-11, R]: " choice
+    safe_read "请输入选项编号 / Select option [0-11, R]: " choice || exit 0
     choice=$(echo "$choice" | tr -d '[:space:]')
     [ -z "$choice" ] && continue
 
