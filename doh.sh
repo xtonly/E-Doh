@@ -1,18 +1,17 @@
-cat << 'EOF' > /usr/local/bin/doh
 #!/usr/bin/env bash
 # ==============================================================================
-# Project   : E-Doh Manager (v4.0.1 Release - Production Hardened)
+# Project   : E-Doh Manager (v4.0.2 Release - Production Hardened)
 # Repo      : https://github.com/xtonly/E-Doh
 # Features  : Dual-Column TUI | Active DNS View | Custom DoH/DoT/DoQ | Rollback
 # Usage     : doh | doh --auto [global|tw|tw_pure|apac|eu|na|cn] [--restart-docker]
 #             doh --changeip | doh --route-isp | doh --test | doh --audit | doh --purge
 # ==============================================================================
 
-VERSION="4.0.1"
+VERSION="4.0.2"
 GH_REPO="xtonly/E-Doh"
 GH_BRANCH="main"
 SCRIPT_PATH="/usr/local/bin/doh"
-FALLBACK_DNSPROXY_VER="v0.86.0"
+FALLBACK_DNSPROXY_VER="v0.87.1"
 
 RAW_URLS=(
     "https://raw.githubusercontent.com/${GH_REPO}/refs/heads/${GH_BRANCH}/doh.sh"
@@ -53,6 +52,8 @@ CACHED_PUB_V4=""
 CACHED_LOCAL_V4=""
 CACHED_V6_STATE=""
 IP_CACHE_TS=0
+CACHED_CORE_LATEST=""
+CORE_VER_CACHE_TS=0
 TX_PREV_ENGINE="none"
 TX_DISABLED_RESOLVED=0
 TX_HAD_CONF=0
@@ -139,6 +140,64 @@ version_gt() {
 get_dnsproxy_version() {
     [ -x "$BIN_PATH" ] || return 1
     "$BIN_PATH" --version 2>&1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1
+}
+
+fetch_latest_dnsproxy_ver() {
+    local fast="${1:-1}" ctime="6" mtime="10" ver=""
+    local gh_res=() api_res=() gh_ip="" api_ip="" dns_ok=0
+    [ "$fast" -eq 1 ] && ctime="2" && mtime="3.5"
+
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 1.5 getent ahostsv4 github.com >/dev/null 2>&1 && dns_ok=1
+    else
+        getent ahostsv4 github.com >/dev/null 2>&1 && dns_ok=1
+    fi
+    if [ "$dns_ok" -eq 0 ]; then
+        gh_ip=$(doh_lookup_ip "github.com" || true)
+        [ -z "$gh_ip" ] && gh_ip="140.82.114.4"
+        gh_res=(--resolve "github.com:443:${gh_ip}")
+    fi
+
+    ver=$(curl -4 --noproxy "*" -sI --connect-timeout "$ctime" --max-time "$mtime" "${gh_res[@]}" \
+        "https://github.com/AdguardTeam/dnsproxy/releases/latest" 2>/dev/null \
+        | grep -i '^location:' | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+
+    if [ -z "$ver" ] && [ "$fast" -eq 0 ]; then
+        dns_ok=0
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 1.5 getent ahostsv4 api.github.com >/dev/null 2>&1 && dns_ok=1
+        else
+            getent ahostsv4 api.github.com >/dev/null 2>&1 && dns_ok=1
+        fi
+        if [ "$dns_ok" -eq 0 ]; then
+            api_ip=$(doh_lookup_ip "api.github.com" || true)
+            [ -z "$api_ip" ] && api_ip="140.82.114.6"
+            api_res=(--resolve "api.github.com:443:${api_ip}")
+        fi
+        ver=$(curl -4 --noproxy "*" -fsSL --connect-timeout "$ctime" --max-time "$mtime" "${api_res[@]}" \
+            "https://api.github.com/repos/AdguardTeam/dnsproxy/releases/latest" 2>/dev/null \
+            | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9.]+"' | head -n1 | grep -oE 'v[0-9.]+')
+    fi
+
+    if [ -n "$ver" ]; then
+        echo "$ver"
+        return 0
+    fi
+    return 1
+}
+
+refresh_core_ver_cache() {
+    local force="${1:-0}" now
+    now=$(date +%s)
+    if [ "$force" -eq 1 ] || [ "$CORE_VER_CACHE_TS" -eq 0 ] || [ $((now - CORE_VER_CACHE_TS)) -ge 600 ]; then
+        CACHED_CORE_LATEST=$(fetch_latest_dnsproxy_ver 1 || true)
+        CORE_VER_CACHE_TS="$now"
+    fi
+}
+
+invalidate_core_ver_cache() {
+    CORE_VER_CACHE_TS=0
+    CACHED_CORE_LATEST=""
 }
 
 detect_engine_mode() {
@@ -462,7 +521,22 @@ fetch_remote_script() {
         [[ "$host" == "raw.githubusercontent.com" ]] && fetch_url="${url}?t=$(date +%s)"
 
         if curl -4 --noproxy "*" -fsSL "${res_arg[@]}" -H "Cache-Control: no-cache" --connect-timeout 5 --max-time 15 "$fetch_url" -o "$target" 2>/dev/null; then
-            if grep -qE "(E-Doh|Easy-DoH) Manager" "$target" 2>/dev/null && bash -n "$target" 2>/dev/null; then
+            sed -i '1s/^\xef\xbb\xbf//; s/\r$//' "$target" 2>/dev/null || true
+            if ! head -n1 "$target" 2>/dev/null | grep -qE '^#!.*bash' \
+                && head -n3 "$target" 2>/dev/null | grep -qE "cat[[:space:]]+<<[[:space:]]*'?EOF'?[[:space:]]*>" \
+                && grep -qE '^#!.*bash' "$target" 2>/dev/null; then
+                awk '
+                    /^#!.*bash/ && !started { started=1 }
+                    started {
+                        if ($0 == "EOF") exit
+                        print
+                    }
+                ' "$target" > "${target}.unwrapped" && mv -f "${target}.unwrapped" "$target"
+                echo -e "${YELLOW}  -> [Fix] 检测到远端包含安装包装，已自动剥离提取纯脚本。${PLAIN}"
+            fi
+            if head -n1 "$target" 2>/dev/null | grep -qE '^#!.*bash' \
+                && grep -qE "(E-Doh|Easy-DoH) Manager" "$target" 2>/dev/null \
+                && bash -n "$target" 2>/dev/null; then
                 echo -e "${GRAY}  -> 成功命中源并通过语法校验 (Source): ${host}${PLAIN}"
                 return 0
             fi
@@ -499,9 +573,9 @@ bootstrap_self() {
     if [ ! -f "$0" ] || [[ "$0" == *"/dev/fd/"* ]] || [ "$0" = "bash" ] || [ "$0" = "-bash" ]; then
         if ensure_script_installed; then
             if [ -r /dev/tty ]; then
-                exec "$SCRIPT_PATH" "$@" </dev/tty
+                exec bash "$SCRIPT_PATH" "$@" </dev/tty
             else
-                exec "$SCRIPT_PATH" "$@"
+                exec bash "$SCRIPT_PATH" "$@"
             fi
         fi
     else
@@ -816,31 +890,18 @@ install_binary() {
     fi
 
     local arch ver="" pkg url tmp_dir tmp_tar bin_found=""
-    local gh_res=() api_res=() dl_res=()
-    local gh_ip="" api_ip="" obj_ip="" rel_ip=""
+    local dl_res=()
+    local gh_ip="" obj_ip="" rel_ip=""
     arch=$(get_arch)
     [ "$arch" = "unsupported" ] && echo -e "${RED}[Error] 不支持的架构 / Unsupported arch: $(uname -m)${PLAIN}" && return 1
 
     echo -e "${CYAN}  -> 正在查询 GitHub 最新 dnsproxy 版本...${PLAIN}"
     if ! getent ahostsv4 github.com >/dev/null 2>&1; then
         gh_ip=$(doh_lookup_ip "github.com" || true); [ -z "$gh_ip" ] && gh_ip="140.82.114.4"
-        gh_res=(--resolve "github.com:443:${gh_ip}")
         dl_res+=(--resolve "github.com:443:${gh_ip}")
     fi
 
-    ver=$(curl -4 --noproxy "*" -sI --connect-timeout 6 --max-time 10 "${gh_res[@]}" \
-        "https://github.com/AdguardTeam/dnsproxy/releases/latest" 2>/dev/null \
-        | grep -i '^location:' | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
-
-    if [ -z "$ver" ]; then
-        if ! getent ahostsv4 api.github.com >/dev/null 2>&1; then
-            api_ip=$(doh_lookup_ip "api.github.com" || true); [ -z "$api_ip" ] && api_ip="140.82.114.6"
-            api_res=(--resolve "api.github.com:443:${api_ip}")
-        fi
-        ver=$(curl -4 --noproxy "*" -fsSL --connect-timeout 6 --max-time 10 "${api_res[@]}" \
-            "https://api.github.com/repos/AdguardTeam/dnsproxy/releases/latest" 2>/dev/null \
-            | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9.]+"' | head -n1 | grep -oE 'v[0-9.]+')
-    fi
+    ver=$(fetch_latest_dnsproxy_ver 0 || true)
 
     if [ "$check_update" -eq 1 ] && [ -n "$cur_ver" ]; then
         if [ -z "$ver" ]; then
@@ -2145,14 +2206,24 @@ toggle_resolv_lock() {
 
 update_self_and_core() {
     while true; do
-        local cur_bin="未安装"
+        refresh_core_ver_cache 0
+        local cur_bin="未安装" core_hint=""
         [ -x "$BIN_PATH" ] && cur_bin=$(get_dnsproxy_version || echo "未知")
+        if [ -n "$CACHED_CORE_LATEST" ]; then
+            if [ "$cur_bin" = "未安装" ] || [ "$cur_bin" = "未知" ]; then
+                core_hint=" ${GRAY}(最新: ${CACHED_CORE_LATEST})${PLAIN}"
+            elif version_gt "$CACHED_CORE_LATEST" "$cur_bin"; then
+                core_hint=" ${YELLOW}(可更新 -> ${CACHED_CORE_LATEST})${PLAIN}"
+            else
+                core_hint=" ${GRAY}(已是最新)${PLAIN}"
+            fi
+        fi
 
         clear
         echo -e "${DIV_BOLD}"
         echo -e " ${CYAN}在线无损更新 / Lossless Update (Script + dnsproxy Core)${PLAIN}"
         echo -e "${DIV_BOLD}"
-        echo -e "  当前脚本 : ${CYAN}v${VERSION}${PLAIN} (${GH_REPO})  |  当前内核 : ${CYAN}${cur_bin}${PLAIN}"
+        echo -e "  当前脚本 : ${CYAN}v${VERSION}${PLAIN} (${GH_REPO})  |  当前内核 : ${CYAN}${cur_bin}${PLAIN}${core_hint}"
         echo -e "${DIV_THIN}"
         echo -e "  ${GREEN}[1]${PLAIN} 仅更新管理脚本 (${GH_REPO}) [GitHub 主源 + CDN 回退]"
         echo -e "  ${GREEN}[2]${PLAIN} 仅检查并更新 AdGuard dnsproxy 内核二进制 (失败自动回滚)"
@@ -2179,6 +2250,8 @@ update_self_and_core() {
                             sleep 1
                             if systemctl is-active --quiet easy-doh && verify_dns_server "127.0.0.1"; then
                                 rm -f "${BIN_PATH}.prev"
+                                invalidate_core_ver_cache
+                                refresh_core_ver_cache 1
                                 echo -e "${GREEN}  -> 新内核 (${new_bin_ver}) 热重启并冒烟验证通过！${PLAIN}"
                             else
                                 echo -e "${RED}  -> [异常回滚] 新内核 (${new_bin_ver}) 与当前配置不兼容，自动回退旧版本 (${old_bin_ver})...${PLAIN}"
@@ -2214,9 +2287,9 @@ update_self_and_core() {
                         echo -e "${GREEN}  -> 脚本已更新 (v${VERSION} -> v${remote_ver:-latest})！按回车重载新面板...${PLAIN}"
                         safe_read "" _reload_dummy || true
                         if [ -r /dev/tty ]; then
-                            exec "$SCRIPT_PATH" </dev/tty
+                            exec bash "$SCRIPT_PATH" </dev/tty
                         else
-                            exec "$SCRIPT_PATH"
+                            exec bash "$SCRIPT_PATH"
                         fi
                     else
                         rm -f "${SCRIPT_PATH}.new"
@@ -2469,6 +2542,7 @@ print_active_dns_panel() {
 # 76 列双栏对称紧凑看板
 render_menu() {
     refresh_ip_cache 0
+    refresh_core_ver_cache 0
 
     local ip_str=""
     if [ "$CACHED_PUB_V4" = "获取超时" ]; then
@@ -2479,14 +2553,30 @@ render_menu() {
         ip_str="${GREEN}${CACHED_PUB_V4}${PLAIN} ${GRAY}(Direct 直连)${PLAIN}"
     fi
 
+    local cur_bin="" core_str=""
+    cur_bin=$(get_dnsproxy_version || true)
+    if [ -z "$cur_bin" ]; then
+        if [ -n "$CACHED_CORE_LATEST" ]; then
+            core_str="${GRAY}未安装${PLAIN} ${GRAY}(最新: ${CACHED_CORE_LATEST})${PLAIN}"
+        else
+            core_str="${GRAY}未安装${PLAIN}"
+        fi
+    else
+        if [ -n "$CACHED_CORE_LATEST" ] && version_gt "$CACHED_CORE_LATEST" "$cur_bin"; then
+            core_str="${GREEN}${cur_bin}${PLAIN} -> ${YELLOW}可更新 ${CACHED_CORE_LATEST} (按10更新)${PLAIN}"
+        elif [ -n "$CACHED_CORE_LATEST" ]; then
+            core_str="${GREEN}${cur_bin}${PLAIN} ${GRAY}(已是最新)${PLAIN}"
+        else
+            core_str="${GREEN}${cur_bin}${PLAIN} ${GRAY}(最新: 检测超时，按R重试)${PLAIN}"
+        fi
+    fi
+
     local eng_str="${RED}Stopped (未运行)${PLAIN}"
     local listen_str="N/A"
     local eng_mode
     eng_mode=$(detect_engine_mode)
     if [ "$eng_mode" = "doh" ]; then
-        local bin_ver=""
-        bin_ver=$(get_dnsproxy_version || true)
-        eng_str="${GREEN}Active (dnsproxy ${bin_ver})${PLAIN}"
+        eng_str="${GREEN}Active (dnsproxy ${cur_bin})${PLAIN}"
         local addrs
         addrs=$(get_yaml_list "listen-addrs" "$CONF_FILE" | paste -sd "," -)
         listen_str="${addrs:-127.0.0.1}:53 (TCP+UDP)"
@@ -2544,6 +2634,7 @@ render_menu() {
     echo -e "${DIV_BOLD}"
     echo -e "  公网地址 Public IP : ${ip_str} | ${CACHED_V6_STATE}"
     echo -e "  运行引擎 Engine    : ${eng_str}  [备份: ${bak_cnt}/3]"
+    echo -e "  内核版本 Core Ver  : ${core_str}"
     echo -e "  监听端点 Listen    : ${listen_str}"
     echo -e "  上游策略 Upstream  : ${CYAN}${up_str}${PLAIN}"
     print_active_dns_panel "$eng_mode"
@@ -2554,7 +2645,7 @@ render_menu() {
     echo -e "  ${GREEN}[3]${PLAIN} TW 动态换 IP 与内网路由         ${GREEN}[9]${PLAIN}  切换 DNS 防篡改锁 (+i)"
     echo -e "  ${GREEN}[4]${PLAIN} 修复 Docker 容器 DNS 泄漏       ${GREEN}[10]${PLAIN} 在线无损更新脚本与内核"
     echo -e "  ${GREEN}[5]${PLAIN} 实测本地 DNS 双栈解析           ${GREEN}[11]${PLAIN} 备份恢复与彻底卸载"
-    echo -e "  ${GREEN}[6]${PLAIN} 全球 12 节点 DoH 并发测速       ${GREEN}[R]${PLAIN}  强制刷新本机公网 IP"
+    echo -e "  ${GREEN}[6]${PLAIN} 全球 12 节点 DoH 并发测速       ${GREEN}[R]${PLAIN}  刷新公网 IP 与内核版本"
     echo -e "${DIV_THIN}"
     echo -e "  ${GREEN}[0]${PLAIN} 退出管理面板 (Exit)"
     echo -e "${DIV_BOLD}"
@@ -2634,9 +2725,10 @@ while true; do
         10) update_self_and_core ;;
         11) uninstall_all ;;
         r|R)
-            echo -ne "\n${CYAN}  -> 正在重新探测本机真实出口公网 IPv4 ...${PLAIN}"
+            echo -ne "\n${CYAN}  -> 正在重新探测公网 IPv4 与最新内核版本 ...${PLAIN}"
             refresh_ip_cache 1
-            echo -e " ${GREEN}${CACHED_PUB_V4}${PLAIN}"
+            refresh_core_ver_cache 1
+            echo -e " ${GREEN}${CACHED_PUB_V4}${PLAIN} | 内核最新: ${CYAN}${CACHED_CORE_LATEST:-超时}${PLAIN}"
             sleep 0.6
             ;;
         0) echo ""; exit 0 ;;
@@ -2646,5 +2738,3 @@ while true; do
             ;;
     esac
 done
-EOF
-chmod +x /usr/local/bin/doh && doh
