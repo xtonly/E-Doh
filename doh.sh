@@ -1,18 +1,18 @@
 cat << 'EOF' > /usr/local/bin/doh
 #!/usr/bin/env bash
 # ==============================================================================
-# Project   : E-Doh Manager (v3.8 Release - Atomic Rollback Hardened)
+# Project   : E-Doh Manager (v3.9 Release - Active DNS View & Atomic Rollback)
 # Repo      : https://github.com/xtonly/E-Doh
-# Features  : Dual-Column TUI | Atomic Rollback | Live Smoke Test | TW ChangeIP
+# Features  : Dual-Column TUI | Active DNS IP View | Atomic Rollback | TW ChangeIP
 # Usage     : doh | doh --auto [global|tw|apac|eu|na|cn] [--restart-docker]
 #             doh --changeip | doh --route-isp | doh --test | doh --audit | doh --purge
 # ==============================================================================
 
-VERSION="3.8"
+VERSION="3.9"
 GH_REPO="xtonly/E-Doh"
 GH_BRANCH="main"
 SCRIPT_PATH="/usr/local/bin/doh"
-FALLBACK_DNSPROXY_VER="v0.75.6"
+FALLBACK_DNSPROXY_VER="v0.86.0"
 
 RAW_URLS=(
     "https://raw.githubusercontent.com/${GH_REPO}/refs/heads/${GH_BRANCH}/doh.sh"
@@ -66,7 +66,7 @@ E-Doh Manager v${VERSION} - 本地加密 DNS (DoH/DoT) 与网络路由管理工�
                                            注: 默认不强杀重启 Docker，需加 --restart-docker 显式授权
   doh --route-isp                          挂载并开机固化 TW 内网换 IP 静态路由
   doh --changeip                           触发 TW 家宽 API 换 IP 并同步刷新状态
-  doh --test                               实测本地 DNS 双栈与 Docker 网桥解析
+  doh --test                               查看当前生效 DNS 明细并实测双栈解析
   doh --audit                              扫描 Docker / 配置文件 / 外部 53 端口泄漏
   doh --purge                              100% 零残留彻底卸载 (含删除 doh 脚本本身)
   doh -v, --version                        显示当前版本
@@ -137,6 +137,29 @@ get_dnsproxy_version() {
     "$BIN_PATH" --version 2>&1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1
 }
 
+get_yaml_list() {
+    local key="$1" file="$2"
+    [ -f "$file" ] || return 0
+    awk -v k="$key" '
+        $0 ~ ("^" k ":") { f=1; next }
+        /^[^[:space:]-]/ { f=0 }
+        f && /^[[:space:]]*-/ {
+            sub(/^[[:space:]]*-[[:space:]]*/, "")
+            sub(/[[:space:]]+#.*$/, "")
+            gsub(/^["\047]|["\047][[:space:]]*$/, "")
+            if ($0 != "") print
+        }
+    ' "$file" 2>/dev/null
+}
+
+short_dns_host() {
+    local raw="$1" s
+    s="${raw#https://}"; s="${s#http://}"; s="${s#tls://}"; s="${s#quic://}"; s="${s#h3://}"
+    s="${s%%/*}"
+    [ "${#s}" -gt 26 ] && s="${s:0:23}..."
+    echo "$s"
+}
+
 is_ipv4() {
     local ip="$1"
     echo "$ip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
@@ -181,13 +204,13 @@ doh_json_query() {
 
 doh_lookup_ip() {
     local domain="$1" ip="" api
-    # 仅保留真正支持 application/dns-json 的 DoH IP 端点
+    # 仅保留全球高可用且真正支持 application/dns-json 的纯 IP 端点
     local apis=(
         "https://1.1.1.1/dns-query"
         "https://8.8.8.8/resolve"
         "https://223.5.5.5/resolve"
         "https://1.0.0.1/dns-query"
-        "https://101.101.101.101/dns-query"
+        "https://8.8.4.4/resolve"
     )
     for api in "${apis[@]}"; do
         if ip=$(doh_json_query "$api" "$domain") && [ -n "$ip" ]; then
@@ -229,7 +252,6 @@ get_public_ipv4() {
     local urls=("https://api-ipv4.ip.sb/ip" "https://ipv4.icanhazip.com" "http://ip.sb" "https://api.ipify.org" "http://checkip.amazonaws.com")
     [ "$fast" -eq 1 ] && urls=("https://api-ipv4.ip.sb/ip" "https://ipv4.icanhazip.com")
 
-    # 1. 仅当本地 DNS 正常时才走域名接口，避免 53 端口瘫痪时白等 15~25 秒
     if local_dns_ok; then
         for u in "${urls[@]}"; do
             pub=$(curl -4 --noproxy "*" -A "Mozilla/5.0" -fsSL --connect-timeout 1.2 --max-time 2.2 "$u" 2>/dev/null | tr -d '[:space:]')
@@ -240,7 +262,6 @@ get_public_ipv4() {
         done
     fi
 
-    # 2. 免 DNS 纯 IP 兜底 (当 53 端口瘫痪且尚未启动 DoH 时秒级返回)
     for trace_ip in "1.1.1.1" "1.0.0.1"; do
         pub=$(curl -4 --noproxy "*" -ksL --connect-timeout 1.2 --max-time 2.2 "https://${trace_ip}/cdn-cgi/trace" 2>/dev/null | awk -F= '/^ip=/{print $2}' | tr -d '[:space:]')
         if is_public_ipv4 "$pub"; then
@@ -249,7 +270,6 @@ get_public_ipv4() {
         fi
     done
 
-    # 3. 极端环境兜底 (仅非快速模式：53 端口被封 + 1.1.1.1 被黑洞时，经由存活 DoH 预解析直连 ip.sb)
     if [ "$fast" -eq 0 ]; then
         rip=$(doh_lookup_ip "api-ipv4.ip.sb" || true)
         if [ -n "$rip" ]; then
@@ -304,7 +324,7 @@ probe_doh_alive() {
 
     if ! is_ipv4 "$host"; then
         case "$b_ip" in
-            1.1.1.1|1.0.0.1|101.101.101.101) json_ep="https://${b_ip}/dns-query" ;;
+            1.1.1.1|1.0.0.1) json_ep="https://${b_ip}/dns-query" ;;
             8.8.8.8|8.8.4.4|223.5.5.5|223.6.6.6) json_ep="https://${b_ip}/resolve" ;;
         esac
         if [ -n "$json_ep" ]; then
@@ -352,7 +372,6 @@ probe_upstream_alive() {
             fi
             ;;
         quic://*|h3://*|sdns://*)
-            # UDP / DNS Stamp 交由启动后的本地 53 真实解析冒烟测试把关，失败自动回滚
             return 0
             ;;
         *)
@@ -363,10 +382,14 @@ probe_upstream_alive() {
 
 pick_best_bootstrap() {
     local prefer="$1"
-    local candidates=("$prefer" "8.8.8.8" "1.1.1.1" "94.140.14.140" "185.222.222.222" "101.101.101.101" "223.5.5.5")
+    # 仅允许真正具备静态 Anycast IP + 官方 TLS IP SAN 证书的 5 大底座
+    local candidates=("$prefer" "8.8.8.8" "1.1.1.1" "9.9.9.11" "94.140.14.140" "223.5.5.5")
     local seen="" ip out code size
     for ip in "${candidates[@]}"; do
-        [ -z "$ip" ] && continue
+        case "$ip" in
+            1.1.1.1|8.8.8.8|9.9.9.11|94.140.14.140|223.5.5.5) ;;
+            *) continue ;;
+        esac
         [[ "$seen" == *"|$ip|"* ]] && continue
         seen="${seen}|${ip}|"
         out=$(curl -4 --noproxy "*" -s -o /dev/null --connect-timeout 1.2 --max-time 2 \
@@ -669,7 +692,6 @@ install_binary() {
         dl_res+=(--resolve "github.com:443:${gh_ip}")
     fi
 
-    # 优先通过 releases/latest 302 Location 提取 tag，绕过 GitHub API 匿名限流
     ver=$(curl -4 --noproxy "*" -sI --connect-timeout 6 --max-time 10 "${gh_res[@]}" \
         "https://github.com/AdguardTeam/dnsproxy/releases/latest" 2>/dev/null \
         | grep -i '^location:' | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
@@ -739,7 +761,6 @@ install_binary() {
 
 check_and_free_port_53() {
     local listeners other_procs
-    # 提取监听在 53 端口的进程，排除 dnsproxy 自身 (兼容 127.0.0.53%lo:53)
     listeners=$(ss -tulnp 2>/dev/null | awk 'NR>1 && $5 ~ /:53$/' | grep -v '"dnsproxy"' || true)
     [ -z "$listeners" ] && return 0
 
@@ -782,14 +803,14 @@ write_doh_config() {
                 "Google|https://8.8.8.8/dns-query"
                 "CF|https://1.1.1.1/dns-query"
                 "AdGuard|https://94.140.14.140/dns-query"
-                "DNS.SB|https://185.222.222.222/dns-query"
+                "DNS.SB|https://doh.dns.sb/dns-query"
             )
             ;;
         apac|apac_opt)
             group_label="Asia-Pacific"
-            pref_boot="185.222.222.222"
+            pref_boot="94.140.14.140"
             candidates=(
-                "DNS.SB|https://185.222.222.222/dns-query"
+                "DNS.SB|https://doh.dns.sb/dns-query"
                 "AdGuard|https://94.140.14.140/dns-query"
                 "IIJ-JP|https://public.dns.iij.jp/dns-query"
                 "CF|https://1.1.1.1/dns-query"
@@ -802,8 +823,8 @@ write_doh_config() {
             candidates=(
                 "Quad9-ECS|https://9.9.9.11/dns-query"
                 "CF|https://1.1.1.1/dns-query"
-                "Mullvad|https://194.242.2.2/dns-query"
-                "DNS.SB|https://185.222.222.222/dns-query"
+                "Wikimedia|https://wikimedia-dns.org/dns-query"
+                "DNS.SB|https://doh.dns.sb/dns-query"
                 "AdGuard|https://94.140.14.140/dns-query"
             )
             ;;
@@ -849,7 +870,7 @@ write_doh_config() {
                 "Quad9-ECS|https://9.9.9.11/dns-query"
                 "CF|https://1.1.1.1/dns-query"
                 "Google|https://8.8.8.8/dns-query"
-                "DNS.SB|https://185.222.222.222/dns-query"
+                "DNS.SB|https://doh.dns.sb/dns-query"
                 "AdGuard|https://94.140.14.140/dns-query"
             )
             ;;
@@ -873,8 +894,8 @@ write_doh_config() {
     done
 
     if [[ "$mode" == tw* ]] && [ ${#alive_urls[@]} -lt 2 ]; then
-        if probe_doh_alive "https://101.101.101.101/dns-query" "$boot_ip"; then
-            alive_urls+=("https://101.101.101.101/dns-query")
+        if probe_doh_alive "https://dns.twnic.tw/dns-query" "$boot_ip"; then
+            alive_urls+=("https://dns.twnic.tw/dns-query")
             alive_names+=("TWNIC")
         fi
     fi
@@ -897,9 +918,7 @@ write_doh_config() {
 
     local joined_names
     if [ "$mode" = "custom" ]; then
-        local short_u1="${alive_urls[0]#https://}"
-        short_u1="${short_u1#tls://}"; short_u1="${short_u1#quic://}"; short_u1="${short_u1#h3://}"; short_u1="${short_u1%%/*}"
-        joined_names="$short_u1"
+        joined_names=$(short_dns_host "${alive_urls[0]}")
     else
         joined_names=$(printf "%s / " "${alive_names[@]}")
         joined_names="${joined_names% / }"
@@ -1081,7 +1100,6 @@ trigger_isp_changeip() {
     done
     echo -e "${PLAIN}"
 
-    # 确认重拨到位后平滑重启 easy-doh，释放绑定在旧公网出口上的 HTTP/2 长连接
     if systemctl is-active --quiet easy-doh; then
         systemctl restart easy-doh 2>/dev/null || true
     fi
@@ -1205,7 +1223,6 @@ SVC_EOF
         return 1
     fi
 
-    # 切管 /etc/resolv.conf 之前，对 127.0.0.1:53 执行真实解析冒烟测试
     if ! verify_dns_server "127.0.0.1"; then
         echo -e "${RED}[Error] 本地 127.0.0.1:53 解析冒烟未通过，已拒绝接管 /etc/resolv.conf！${PLAIN}"
         echo -e "${YELLOW}  -> 请按 [8] 查看运行日志排查上游连通性。${PLAIN}"
@@ -1242,7 +1259,6 @@ fix_docker_dns() {
     live_dip=$(get_docker_ip)
     dip="${live_dip:-172.17.0.1}"
 
-    # 防止 LXC 等无权开启 ip_nonlocal_bind 的容器在 docker0 未启动时绑定不存在的 IP 搞崩 easy-doh
     if [ -z "$live_dip" ] && ! ensure_nonlocal_bind; then
         echo -e "${YELLOW}  -> [安全跳过] 当前 docker0 尚未创建且容器无权开启 ip_nonlocal_bind，请先执行 systemctl start docker 后再运行 [4]。${PLAIN}"
         return 0
@@ -1251,7 +1267,6 @@ fix_docker_dns() {
     mkdir -p /etc/docker "$WORK_DIR"
     echo "$dip" > "${WORK_DIR}/docker_ip.state"
 
-    # 放行默认 docker0 与 docker compose 自定义 br-* 网桥到 ${dip}:53
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw allow in on docker0 to "$dip" port 53 >/dev/null 2>&1 || true
         ufw allow from 172.16.0.0/12 to "$dip" port 53 >/dev/null 2>&1 || true
@@ -1363,7 +1378,6 @@ revert_docker_dns() {
     if command -v ufw >/dev/null 2>&1; then
         ufw delete allow in on docker0 to "$dip" port 53 >/dev/null 2>&1 || true
         ufw delete allow from 172.16.0.0/12 to "$dip" port 53 >/dev/null 2>&1 || true
-        # 兼容清理旧版本规则
         ufw delete allow in on docker0 to any port 53 >/dev/null 2>&1 || true
         ufw delete allow from 172.16.0.0/12 to any port 53 >/dev/null 2>&1 || true
     fi
@@ -1445,13 +1459,13 @@ enable_native_dot() {
     local had_easy_conf=0
     [ -f /etc/systemd/resolved.conf.d/99-easy-doh.conf ] && had_easy_conf=1
 
-    # 无损切换：先保留正在运行的 easy-doh (127.0.0.1:53)，让 systemd-resolved 在 127.0.0.53:53 完成 853 冒烟验证
+    # 无损切换：先保留正在运行的 easy-doh (127.0.0.1:53)，在 127.0.0.53:53 完成 853 冒烟验证
     echo -e "${CYAN}  -> 正在启动 systemd-resolved DoT (853) 并进行真实解析冒烟测试...${PLAIN}"
     rm -f /etc/systemd/resolved.conf.d/99-easy-doh.conf
     mkdir -p /etc/systemd/resolved.conf.d
     cat << 'DOT_EOF' > /etc/systemd/resolved.conf.d/99-native-dot.conf
 [Resolve]
-DNS=94.140.14.140#unfiltered.adguard-dns.com 185.222.222.222#dns.sb 1.1.1.1#cloudflare-dns.com
+DNS=94.140.14.140#unfiltered.adguard-dns.com 185.222.222.222#dot.sb 1.1.1.1#cloudflare-dns.com
 FallbackDNS=8.8.8.8#dns.google 101.101.101.101#dns.twnic.tw
 DNSOverTLS=yes
 DNSStubListener=yes
@@ -1475,7 +1489,6 @@ RES_EOF
         return 1
     fi
 
-    # 853 真实解析通过后，再安全切管系统 DNS、停止 easy-doh 并清理 Docker 网桥注入
     systemctl stop easy-doh 2>/dev/null || true
     systemctl disable easy-doh 2>/dev/null || true
     rm -f "$SYSCTL_FILE"
@@ -1520,7 +1533,6 @@ run_deploy_core() {
         return 1
     fi
 
-    # 核心切换全部成功，提交事务清理回滚槽
     commit_tx_state
 
     echo -e "${CYAN}[4/4] 检查 Docker 与台湾内网换 IP 路由环境...${PLAIN}"
@@ -1573,7 +1585,7 @@ deploy_doh_wizard() {
         echo -e "  ${GREEN}[1]${PLAIN} 全球自动优选 (Global)   : Quad9-ECS / CF / Google / DNS.SB / AdGuard"
         echo -e "  ${GREEN}[2]${PLAIN} 台湾本土优化 (Taiwan)   : HiNet / Google / CF / AdGuard + 换IP路由"
         echo -e "  ${GREEN}[3]${PLAIN} 亚太新港日组 (APAC)     : DNS.SB / AdGuard / 日本IIJ / CF / Google"
-        echo -e "  ${GREEN}[4]${PLAIN} 欧洲纯IP专线 (Europe)   : Quad9-ECS / CF / Mullvad / DNS.SB"
+        echo -e "  ${GREEN}[4]${PLAIN} 欧洲隐私专线 (Europe)   : Quad9-ECS / CF / Wikimedia / DNS.SB"
         echo -e "  ${GREEN}[5]${PLAIN} 北美极速专线 (America)  : Quad9-ECS / CF / OpenDNS / ControlD"
         echo -e "  ${GREEN}[6]${PLAIN} 中国大陆优化 (Mainland) : 阿里DoH / 腾讯DNSPod / 360DoH 负载均衡"
         echo -e "  ${GREEN}[7]${PLAIN} 自定义上游源 (Custom)   : 手动输入主/备 DoH 或 DoT 加密地址"
@@ -1628,7 +1640,7 @@ deploy_doh_wizard() {
     done
 }
 
-# 严格 76 列宽并发测速表 (兼容老版本 curl，支持 Ctrl+C 安全清理)
+# 严格 76 列宽并发测速表 (已移除停服的 Mullvad，替换为 Wikimedia DNS，修正 TWNIC 与 DNS.SB)
 benchmark_global_upstreams() {
     echo -e "\n${DIV_BOLD}"
     echo -e " ${CYAN}全球 12 节点 DoH 并发测速 (Warm = 连接复用 | Cold = 首次握手)${PLAIN}"
@@ -1643,14 +1655,14 @@ benchmark_global_upstreams() {
         "Quad9 ECS|https://9.9.9.11/dns-query|全球纯IP+ECS (9.9.9.11)"
         "Cloudflare|https://1.1.1.1/dns-query|全球泛播 (1.1.1.1)"
         "Google ECS|https://8.8.8.8/dns-query|全球泛播+ECS (8.8.8.8)"
-        "DNS.SB (xTom)|https://185.222.222.222/dns-query|欧亚骨干+ECS (185.222)"
-        "Mullvad EU|https://194.242.2.2/dns-query|欧洲纯IP隐私 (194.242)"
+        "DNS.SB (xTom)|https://doh.dns.sb/dns-query|欧亚骨干+ECS (doh.dns.sb)"
+        "Wikimedia EU|https://wikimedia-dns.org/dns-query|维基零日志隐私 (欧亚美)"
         "OpenDNS Cisco|https://doh.opendns.com/dns-query|欧美骨干 (opendns.com)"
         "Control D (p0)|https://freedns.controld.com/p0|北美纯净 (controld.com)"
         "AdGuard Pure|https://94.140.14.140/dns-query|全球纯净+ECS (94.140)"
         "IIJ Japan|https://public.dns.iij.jp/dns-query|日本骨干网 (iij.jp)"
         "HiNet Taiwan|https://dns.hinet.net/dns-query|台湾中华电信 (hinet)"
-        "TWNIC Quad101|https://101.101.101.101/dns-query|台湾官方 (限台IP访问)"
+        "TWNIC Quad101|https://dns.twnic.tw/dns-query|台湾官方 (限台IP访问)"
         "AliDNS China|https://223.5.5.5/dns-query|中国大陆阿里 (223.5)"
     )
 
@@ -1711,9 +1723,50 @@ benchmark_global_upstreams() {
     echo -e "${DIV_BOLD}"
 }
 
-# 严格 76 列宽双栈解析实测表
+# 展示当前已应用的真实 DoH / DoT / 系统 DNS 节点完整明细（含域名实时解析 IP）
+show_active_dns_detail() {
+    echo -e " ${CYAN}当前生效 DNS 端点明细 / Active Upstream Endpoints${PLAIN}"
+    echo -e "${DIV_THIN}"
+    local sys_ns
+    sys_ns=$(awk '/^[[:space:]]*nameserver[[:space:]]+/{print $2}' /etc/resolv.conf 2>/dev/null | paste -sd ", " -)
+    echo -e "  系统 /etc/resolv.conf : ${CYAN}${sys_ns:-无}${PLAIN}"
+
+    if systemctl is-active --quiet easy-doh && [ -f "$CONF_FILE" ]; then
+        local u host resolved_ip boot_list
+        boot_list=$(get_yaml_list "bootstrap" "$CONF_FILE" | while IFS= read -r b; do short_dns_host "$b"; done | paste -sd ", " -)
+        echo -e "  Bootstrap 底座 IP     : ${GREEN}${boot_list:-默认}${PLAIN}"
+        echo -e "  生效 DoH/DoT 上游列表 :"
+        while IFS= read -r u; do
+            [ -z "$u" ] && continue
+            host=$(short_dns_host "$u")
+            host="${host%%:*}"
+            if is_ipv4 "$host"; then
+                printf "    - ${GREEN}%-44s${PLAIN} ${GRAY}[纯 IP]${PLAIN}\n" "$u"
+            else
+                resolved_ip=$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | head -n1)
+                if [ -n "$resolved_ip" ]; then
+                    printf "    - ${GREEN}%-44s${PLAIN} ${GRAY}[IP: %s]${PLAIN}\n" "$u" "$resolved_ip"
+                else
+                    printf "    - ${GREEN}%-44s${PLAIN} ${GRAY}[域名]${PLAIN}\n" "$u"
+                fi
+            fi
+        done < <(get_yaml_list "upstream" "$CONF_FILE")
+    elif [ -f /etc/systemd/resolved.conf.d/99-native-dot.conf ] && systemctl is-active --quiet systemd-resolved; then
+        local dot_dns dot_fb
+        dot_dns=$(awk -F= '/^DNS=/{print $2}' /etc/systemd/resolved.conf.d/99-native-dot.conf 2>/dev/null)
+        dot_fb=$(awk -F= '/^FallbackDNS=/{print $2}' /etc/systemd/resolved.conf.d/99-native-dot.conf 2>/dev/null)
+        echo -e "  生效原生 DoT (853)    : ${GREEN}${dot_dns}${PLAIN}"
+        [ -n "$dot_fb" ] && echo -e "  备用原生 DoT (853)    : ${GRAY}${dot_fb}${PLAIN}"
+    else
+        echo -e "  加密 DNS 状态         : ${YELLOW}未运行 (当前直接走 /etc/resolv.conf 明文 53)${PLAIN}"
+    fi
+}
+
+# 严格 76 列宽双栈解析实测表 (含当前生效 DNS 明细)
 test_all_dns() {
     echo -e "\n${DIV_BOLD}"
+    show_active_dns_detail
+    echo -e "${DIV_THIN}"
     echo -e " ${CYAN}本地系统 DNS 双栈解析实测 / Local DNS Resolution Test${PLAIN}"
     echo -e "${DIV_THIN}"
     local domain
@@ -1744,8 +1797,13 @@ test_all_dns() {
             if command -v dig >/dev/null 2>&1; then
                 d_res=$(dig +short +time=2 +tries=1 @"${dip}" google.com A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
             elif command -v nslookup >/dev/null 2>&1; then
-                d_res=$(timeout 2 nslookup google.com "${dip}" 2>/dev/null \
-                    | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$dip_re"'$/) {print $i; exit}}')
+                if command -v timeout >/dev/null 2>&1; then
+                    d_res=$(timeout 2 nslookup google.com "${dip}" 2>/dev/null \
+                        | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$dip_re"'$/) {print $i; exit}}')
+                else
+                    d_res=$(nslookup google.com "${dip}" 2>/dev/null \
+                        | awk '/^Name:/{in_ans=1; next} in_ans && /Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^'"$dip_re"'$/) {print $i; exit}}')
+                fi
             fi
             if [ -n "$d_res" ]; then
                 printf "  ${GREEN}[OK]${PLAIN}  %-14s | %-15s | @%s:53\n" "Docker Bridge" "$d_res" "$dip"
@@ -1799,7 +1857,6 @@ audit_leaks() {
     dip=$(get_docker_ip)
     dip_re="${dip:-172.17.0.1}"
     dip_re="${dip_re//./\\.}"
-    # ss -tunap 第 6 列为 Peer Address:Port (对端目标地址)
     live_53=$(ss -tunap 2>/dev/null | awk -v dre="$dip_re" 'NR>1 && $6 ~ /:53$/ && $6 !~ ("^(127\\.0\\.0\\.|\\[::1\\]|" dre "):")' || true)
     if [ -z "$live_53" ]; then
         echo -e "     ${GREEN}[OK] 完美！当前没有任何进程向公网 53 端口发起连接。${PLAIN}"
@@ -1975,7 +2032,6 @@ restore_backup_wizard() {
     [[ ! "$confirm_r" =~ ^[Yy]$ ]] && return 0
 
     chattr -i /etc/resolv.conf 2>/dev/null || true
-    # --unlink-first 防止解压普通文件时穿透已有符号链接
     if tar --unlink-first -xzf "$chosen" -C / 2>/dev/null || tar -xzf "$chosen" -C / 2>/dev/null; then
         if [ -f "$CONF_FILE" ] && grep -q 'nameserver[[:space:]]*127\.0\.0\.1' /etc/resolv.conf 2>/dev/null; then
             systemctl restart easy-doh 2>/dev/null || true
@@ -2092,6 +2148,76 @@ uninstall_all() {
     done
 }
 
+# 主面板「生效节点 ActiveDNS」自适应 76 列对齐渲染 (0ms 本地读取，永不溢出)
+print_active_dns_panel() {
+    local eng_mode="$1"
+    local prefix="  生效节点 ActiveDNS : "
+    local indent="                       "
+    local max_w=51
+
+    if [ "$eng_mode" = "doh" ] && [ -f "$CONF_FILE" ]; then
+        local items=() u boot="" line="" item candidate suffix="" first=1
+        while IFS= read -r u; do
+            [ -n "$u" ] && items+=("$(short_dns_host "$u")")
+        done < <(get_yaml_list "upstream" "$CONF_FILE")
+        boot=$(get_yaml_list "bootstrap" "$CONF_FILE" | head -n1)
+        [ -n "$boot" ] && boot=$(short_dns_host "$boot")
+
+        if [ ${#items[@]} -eq 0 ]; then
+            echo -e "${prefix}${GRAY}N/A${PLAIN}"
+            return 0
+        fi
+
+        for item in "${items[@]}"; do
+            if [ -z "$line" ]; then
+                line="$item"
+            else
+                candidate="${line}, ${item}"
+                if [ "${#candidate}" -le "$max_w" ]; then
+                    line="$candidate"
+                else
+                    if [ "$first" -eq 1 ]; then
+                        echo -e "${prefix}${GREEN}${line}${PLAIN}"
+                        first=0
+                    else
+                        echo -e "${indent}${GREEN}${line}${PLAIN}"
+                    fi
+                    line="$item"
+                fi
+            fi
+        done
+
+        [ -n "$boot" ] && suffix=" (Boot: ${boot})"
+        if [ $((${#line} + ${#suffix})) -le "$max_w" ]; then
+            if [ "$first" -eq 1 ]; then
+                echo -e "${prefix}${GREEN}${line}${PLAIN}${GRAY}${suffix}${PLAIN}"
+            else
+                echo -e "${indent}${GREEN}${line}${PLAIN}${GRAY}${suffix}${PLAIN}"
+            fi
+        else
+            if [ "$first" -eq 1 ]; then
+                echo -e "${prefix}${GREEN}${line}${PLAIN}"
+            else
+                echo -e "${indent}${GREEN}${line}${PLAIN}"
+            fi
+            [ -n "$boot" ] && echo -e "${indent}${GRAY}Bootstrap: ${boot}${PLAIN}"
+        fi
+    elif [ "$eng_mode" = "dot" ]; then
+        local dot_ips
+        dot_ips=$(awk -F= '/^DNS=/{print $2}' /etc/systemd/resolved.conf.d/99-native-dot.conf 2>/dev/null \
+            | tr ' ' '\n' | sed 's/#.*//' | awk 'NF' | paste -sd ", " -)
+        echo -e "${prefix}${GREEN}${dot_ips:-N/A}${PLAIN} ${GRAY}(TLS 853)${PLAIN}"
+    else
+        local sys_ns
+        sys_ns=$(awk '/^[[:space:]]*nameserver[[:space:]]+/{print $2}' /etc/resolv.conf 2>/dev/null | paste -sd ", " -)
+        if [ -n "$sys_ns" ]; then
+            echo -e "${prefix}${YELLOW}${sys_ns}${PLAIN} ${GRAY}(系统明文53)${PLAIN}"
+        else
+            echo -e "${prefix}${RED}无可用 DNS${PLAIN}"
+        fi
+    fi
+}
+
 # 76 列双栏对称紧凑看板
 render_menu() {
     refresh_ip_cache 0
@@ -2107,16 +2233,17 @@ render_menu() {
 
     local eng_str="${RED}Stopped (未运行)${PLAIN}"
     local listen_str="N/A"
-    local doh_running=0
+    local eng_mode="none"
     if systemctl is-active --quiet easy-doh; then
-        doh_running=1
+        eng_mode="doh"
         local bin_ver=""
         bin_ver=$(get_dnsproxy_version || true)
         eng_str="${GREEN}Active (dnsproxy ${bin_ver})${PLAIN}"
         local addrs
-        addrs=$(awk '/^listen-addrs:/{f=1;next} /^[^[:space:]-]/{f=0} f{if(match($0, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) print substr($0, RSTART, RLENGTH)}' "$CONF_FILE" 2>/dev/null | paste -sd "," -)
+        addrs=$(get_yaml_list "listen-addrs" "$CONF_FILE" | paste -sd "," -)
         listen_str="${addrs:-127.0.0.1}:53 (TCP+UDP)"
     elif [ -f /etc/systemd/resolved.conf.d/99-native-dot.conf ] && systemctl is-active --quiet systemd-resolved; then
+        eng_mode="dot"
         eng_str="${GREEN}Active (Native DoT 853)${PLAIN}"
         listen_str="127.0.0.53:53 (TCP+UDP)"
     fi
@@ -2138,13 +2265,13 @@ render_menu() {
         dip=$(get_docker_ip)
         dip="${dip:-172.17.0.1}"
         if grep -Fq "\"${dip}\"" "$DOCKER_DAEMON" 2>/dev/null; then
-            if [ "$doh_running" -eq 1 ]; then
+            if [ "$eng_mode" = "doh" ]; then
                 b_dk="${GREEN}已保护${PLAIN}"
             else
                 b_dk="${RED}冲突!${PLAIN}"
             fi
         else
-            if [ "$doh_running" -eq 1 ]; then
+            if [ "$eng_mode" = "doh" ]; then
                 b_dk="${YELLOW}待修复${PLAIN}"
             else
                 b_dk="${GRAY}默认${PLAIN}"
@@ -2172,6 +2299,7 @@ render_menu() {
     echo -e "  运行引擎 Engine    : ${eng_str}  [备份: ${bak_cnt}/3]"
     echo -e "  监听端点 Listen    : ${listen_str}"
     echo -e "  上游策略 Upstream  : ${CYAN}${up_str}${PLAIN}"
+    print_active_dns_panel "$eng_mode"
     echo -e "  系统防护 Guards    : DNS锁[${b_lock}] | Docker[${b_dk}] | 换IP路由[${b_rt}]"
     echo -e "${DIV_THIN}"
     echo -e "  ${GREEN}[1]${PLAIN} 安装/切换地区 DoH 策略          ${GREEN}[7]${PLAIN}  全盘扫描 53 端口泄漏"
