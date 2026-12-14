@@ -1,14 +1,14 @@
 cat << 'EOF' > /usr/local/bin/doh
 #!/usr/bin/env bash
 # ==============================================================================
-# Project   : E-Doh Manager (v3.9 Release - Active DNS View & Atomic Rollback)
+# Project   : E-Doh Manager (v4.0 Release - Custom Menu & Blackhole Hardened)
 # Repo      : https://github.com/xtonly/E-Doh
-# Features  : Dual-Column TUI | Active DNS IP View | Atomic Rollback | TW ChangeIP
+# Features  : Dual-Column TUI | Active DNS View | Custom DoH/DoT/DoQ | Rollback
 # Usage     : doh | doh --auto [global|tw|apac|eu|na|cn] [--restart-docker]
 #             doh --changeip | doh --route-isp | doh --test | doh --audit | doh --purge
 # ==============================================================================
 
-VERSION="3.9"
+VERSION="4.0"
 GH_REPO="xtonly/E-Doh"
 GH_BRANCH="main"
 SCRIPT_PATH="/usr/local/bin/doh"
@@ -58,12 +58,13 @@ TX_DISABLED_RESOLVED=0
 
 show_help() {
     cat << HELP_EOF
-E-Doh Manager v${VERSION} - 本地加密 DNS (DoH/DoT) 与网络路由管理工具
+E-Doh Manager v${VERSION} - 本地加密 DNS (DoH/DoT/DoQ) 与网络路由管理工具
 
 用法 (Usage):
   doh                                      打开交互式双栏管理面板
   doh --auto [region] [--restart-docker]   静默部署 DoH (region: global|tw|apac|eu|na|cn)
                                            注: 默认不强杀重启 Docker，需加 --restart-docker 显式授权
+  doh --native-dot                         启用系统原生 systemd-resolved DoT (853 急救模式)
   doh --route-isp                          挂载并开机固化 TW 内网换 IP 静态路由
   doh --changeip                           触发 TW 家宽 API 换 IP 并同步刷新状态
   doh --test                               查看当前生效 DNS 明细并实测双栈解析
@@ -137,6 +138,16 @@ get_dnsproxy_version() {
     "$BIN_PATH" --version 2>&1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1
 }
 
+detect_engine_mode() {
+    if systemctl is-active --quiet easy-doh; then
+        echo "doh"
+    elif [ -f /etc/systemd/resolved.conf.d/99-native-dot.conf ] && systemctl is-active --quiet systemd-resolved; then
+        echo "dot"
+    else
+        echo "none"
+    fi
+}
+
 get_yaml_list() {
     local key="$1" file="$2"
     [ -f "$file" ] || return 0
@@ -204,13 +215,14 @@ doh_json_query() {
 
 doh_lookup_ip() {
     local domain="$1" ip="" api
-    # 仅保留全球高可用且真正支持 application/dns-json 的纯 IP 端点
+    # 兼容 1.1.1.1 / 8.8.8.8 被黑洞的机房 (引入 185.222.222.222 境外 JSON 备胎)
     local apis=(
         "https://1.1.1.1/dns-query"
         "https://8.8.8.8/resolve"
-        "https://223.5.5.5/resolve"
+        "https://185.222.222.222/dns-query"
         "https://1.0.0.1/dns-query"
         "https://8.8.4.4/resolve"
+        "https://223.5.5.5/resolve"
     )
     for api in "${apis[@]}"; do
         if ip=$(doh_json_query "$api" "$domain") && [ -n "$ip" ]; then
@@ -571,11 +583,13 @@ ensure_safe_resolv_fallback() {
     fi
 
     if [ "$bad_resolv" -eq 1 ]; then
-        echo -e "${YELLOW}  -> [防断网兜底] 检测到 /etc/resolv.conf 无有效可用 DNS，自动写入公共 DNS 兜底...${PLAIN}"
+        echo -e "${YELLOW}  -> [防断网兜底] 检测到 /etc/resolv.conf 无有效可用 DNS，自动写入三重公共 DNS 兜底...${PLAIN}"
         chattr -i /etc/resolv.conf 2>/dev/null || true
         rm -f /etc/resolv.conf
+        # 首行放 94.140.14.140，确保 1.1.1.1/8.8.8.8 被黑洞的机房也能立刻解析
         cat << 'FB_RES' > /etc/resolv.conf
 # Fallback DNS written by E-Doh Safety Guard
+nameserver 94.140.14.140
 nameserver 1.1.1.1
 nameserver 8.8.8.8
 FB_RES
@@ -583,16 +597,10 @@ FB_RES
 }
 
 snapshot_prev_state() {
-    TX_PREV_ENGINE="none"
+    TX_PREV_ENGINE=$(detect_engine_mode)
     TX_DISABLED_RESOLVED=0
     rm -rf "$ROLLBACK_DIR"
     mkdir -p "$ROLLBACK_DIR"
-
-    if systemctl is-active --quiet easy-doh; then
-        TX_PREV_ENGINE="doh"
-    elif [ -f /etc/systemd/resolved.conf.d/99-native-dot.conf ] && systemctl is-active --quiet systemd-resolved; then
-        TX_PREV_ENGINE="dot"
-    fi
 
     [ -f "$CONF_FILE" ] && cp -f "$CONF_FILE" "${ROLLBACK_DIR}/config.yaml"
     [ -f "$STATE_FILE" ] && cp -f "$STATE_FILE" "${ROLLBACK_DIR}/profile.state"
@@ -729,7 +737,7 @@ install_binary() {
     echo -e "${CYAN}  -> 正在下载 dnsproxy (${cur_ver:+${cur_ver} -> }${ver} / ${arch})...${PLAIN}"
     if ! curl -4 --noproxy "*" -fL -# --connect-timeout 15 --max-time 120 --retry 2 \
         "${dl_res[@]}" -o "$tmp_tar" "$url"; then
-        echo -e "${RED}[Error] 下载失败 (请检查网络、系统时间 date 或 ca-certificates)！可尝试主菜单 [2] 原生 DoT。${PLAIN}"
+        echo -e "${RED}[Error] 下载失败 (请检查网络、系统时间 date 或 ca-certificates)！若系统含 systemd-resolved 可执行 doh --native-dot 急救。${PLAIN}"
         rm -rf "$tmp_dir"
         return 1
     fi
@@ -804,6 +812,14 @@ write_doh_config() {
                 "CF|https://1.1.1.1/dns-query"
                 "AdGuard|https://94.140.14.140/dns-query"
                 "DNS.SB|https://doh.dns.sb/dns-query"
+            )
+            ;;
+        tw_pure)
+            group_label="TW Pure"
+            pref_boot="94.140.14.140"
+            candidates=(
+                "HiNet|https://dns.hinet.net/dns-query"
+                "TWNIC|https://dns.twnic.tw/dns-query"
             )
             ;;
         apac|apac_opt)
@@ -893,7 +909,7 @@ write_doh_config() {
         fi
     done
 
-    if [[ "$mode" == tw* ]] && [ ${#alive_urls[@]} -lt 2 ]; then
+    if [[ "$mode" = "tw" || "$mode" = "tw_opt" ]] && [ ${#alive_urls[@]} -lt 2 ]; then
         if probe_doh_alive "https://dns.twnic.tw/dns-query" "$boot_ip"; then
             alive_urls+=("https://dns.twnic.tw/dns-query")
             alive_names+=("TWNIC")
@@ -906,8 +922,8 @@ write_doh_config() {
         echo -e "${YELLOW}  -> [避坑] 已剔除本机超时/不可达节点: ${dead_str%, }${PLAIN}"
     fi
 
-    if [ "$mode" = "custom" ] && [ ${#alive_urls[@]} -eq 0 ]; then
-        echo -e "${RED}[Error] 自定义上游全部探活失败，已中止切换以防本机断网！${PLAIN}"
+    if [[ "$mode" = "custom" || "$mode" = "tw_pure" ]] && [ ${#alive_urls[@]} -eq 0 ]; then
+        echo -e "${RED}[Error] 指定上游全部探活失败，已中止切换以防本机断网！${PLAIN}"
         return 1
     fi
 
@@ -916,9 +932,14 @@ write_doh_config() {
         alive_names=("Fallback-${boot_ip}")
     fi
 
-    local joined_names
+    local joined_names="" u
     if [ "$mode" = "custom" ]; then
-        joined_names=$(short_dns_host "${alive_urls[0]}")
+        local custom_hosts=()
+        for u in "${alive_urls[@]}"; do
+            custom_hosts+=("$(short_dns_host "$u")")
+        done
+        joined_names=$(printf "%s / " "${custom_hosts[@]}")
+        joined_names="${joined_names% / }"
     else
         joined_names=$(printf "%s / " "${alive_names[@]}")
         joined_names="${joined_names% / }"
@@ -946,7 +967,6 @@ bootstrap:
 upstream:
 YAML_BODY
 
-    local u
     for u in "${alive_urls[@]}"; do
         echo "  - \"${u}\"" >> "$CONF_FILE"
     done
@@ -1451,7 +1471,8 @@ enable_native_dot() {
     echo -e " ${CYAN}启用系统原生 DoT 模式 / Native systemd-resolved DoT (Port 853)${PLAIN}"
     echo -e "${DIV_THIN}"
     if ! systemctl list-unit-files 2>/dev/null | grep -q "systemd-resolved"; then
-        echo -e "${RED}[Error] 系统未安装 systemd-resolved，请使用选项 [1] 部署 DoH！${PLAIN}"
+        echo -e "${RED}[Error] 系统未安装 systemd-resolved (Debian 12+ 默认不预装)。${PLAIN}"
+        echo -e "${YELLOW}  -> 请直接使用主菜单 [1] 或 [2] 部署 dnsproxy (原生支持 DoH/DoT/DoQ)！${PLAIN}"
         return 1
     fi
 
@@ -1459,7 +1480,6 @@ enable_native_dot() {
     local had_easy_conf=0
     [ -f /etc/systemd/resolved.conf.d/99-easy-doh.conf ] && had_easy_conf=1
 
-    # 无损切换：先保留正在运行的 easy-doh (127.0.0.1:53)，在 127.0.0.53:53 完成 853 冒烟验证
     echo -e "${CYAN}  -> 正在启动 systemd-resolved DoT (853) 并进行真实解析冒烟测试...${PLAIN}"
     rm -f /etc/systemd/resolved.conf.d/99-easy-doh.conf
     mkdir -p /etc/systemd/resolved.conf.d
@@ -1569,7 +1589,7 @@ run_deploy_core() {
     test_all_dns
 }
 
-# 二级子菜单 [1]：严格 76 列宽对齐，独立驻留
+# 二级子菜单 [1]：6 大地区智能预设，自动探测并剔除本机黑洞节点
 deploy_doh_wizard() {
     while true; do
         local cur_up="None (未配置)"
@@ -1588,11 +1608,10 @@ deploy_doh_wizard() {
         echo -e "  ${GREEN}[4]${PLAIN} 欧洲隐私专线 (Europe)   : Quad9-ECS / CF / Wikimedia / DNS.SB"
         echo -e "  ${GREEN}[5]${PLAIN} 北美极速专线 (America)  : Quad9-ECS / CF / OpenDNS / ControlD"
         echo -e "  ${GREEN}[6]${PLAIN} 中国大陆优化 (Mainland) : 阿里DoH / 腾讯DNSPod / 360DoH 负载均衡"
-        echo -e "  ${GREEN}[7]${PLAIN} 自定义上游源 (Custom)   : 手动输入主/备 DoH 或 DoT 加密地址"
         echo -e "  ${GREEN}[0]${PLAIN} 返回主菜单   (Back)"
         echo -e "${DIV_BOLD}"
-        local up_opt mode="" c1="" c2=""
-        safe_read "请选择策略编号 / Select strategy [0-7]: " up_opt
+        local up_opt mode=""
+        safe_read "请选择策略编号 / Select strategy [0-6]: " up_opt
         up_opt=$(echo "$up_opt" | tr -d '[:space:]')
         [ -z "$up_opt" ] && continue
 
@@ -1604,10 +1623,51 @@ deploy_doh_wizard() {
             4) mode="eu_opt" ;;
             5) mode="na_opt" ;;
             6) mode="cn_opt" ;;
-            7)
-                mode="custom"
+            *)
+                echo -e "\n${RED}[Warn] 无效选项 '${up_opt}'，请输入 0-6 之间的数字！${PLAIN}"
+                sleep 1
+                continue
+                ;;
+        esac
+        echo ""
+        run_deploy_core "$mode" "" "" 0 0
+        pause_submenu
+    done
+}
+
+# 二级子菜单 [2]：自定义 DoH / DoT / DoQ 上游向导 (含纯台湾本土一键组合)
+custom_doh_wizard() {
+    while true; do
+        local cur_up="None (未配置)" eng_mode
+        [ -f "$STATE_FILE" ] && cur_up=$(head -n1 "$STATE_FILE")
+        [ "${#cur_up}" -gt 54 ] && cur_up="${cur_up:0:51}..."
+        eng_mode=$(detect_engine_mode)
+
+        clear
+        echo -e "${DIV_BOLD}"
+        echo -e " ${CYAN}自定义加密 DNS 上游源 (支持 DoH / DoT / DoQ / H3 + 自动回滚保护)${PLAIN}"
+        echo -e "${DIV_BOLD}"
+        echo -e "  上游策略 Upstream  : ${CYAN}${cur_up}${PLAIN}"
+        print_active_dns_panel "$eng_mode"
+        echo -e "${DIV_THIN}"
+        echo -e "  ${GREEN}[1]${PLAIN} 手动输入主/备加密 DNS (https:// | tls:// | quic:// | h3://)"
+        echo -e "  ${GREEN}[2]${PLAIN} 纯台湾本土组合 (TW Pure) : 仅 HiNet + TWNIC，零海外分流"
+        echo -e "  ${GREEN}[0]${PLAIN} 返回主菜单 (Back)"
+        echo -e "${DIV_THIN}"
+        echo -e "  ${GRAY}示例 DoH : https://dns.hinet.net/dns-query | https://94.140.14.140/dns-query${PLAIN}"
+        echo -e "  ${GRAY}示例 DoT : tls://94.140.14.140:853         | tls://dns.hinet.net:853${PLAIN}"
+        echo -e "  ${GRAY}示例 DoQ : quic://unfiltered.adguard-dns.com:853${PLAIN}"
+        echo -e "${DIV_BOLD}"
+        local c_opt c1="" c2=""
+        safe_read "请选择操作编号 / Select option [0-2]: " c_opt
+        c_opt=$(echo "$c_opt" | tr -d '[:space:]')
+        [ -z "$c_opt" ] && continue
+
+        case "$c_opt" in
+            0) return 0 ;;
+            1)
                 echo ""
-                safe_read "  请输入主加密 DNS (留空取消，如 https://dns.hinet.net/dns-query): " c1
+                safe_read "  请输入主加密 DNS (留空取消): " c1
                 c1=$(echo "$c1" | tr -d '[:space:]')
                 if [ -z "$c1" ]; then
                     echo -e "  ${YELLOW}[Info] 输入为空，已取消自定义配置。${PLAIN}"
@@ -1619,28 +1679,31 @@ deploy_doh_wizard() {
                     sleep 2
                     continue
                 fi
-                safe_read "  请输入备加密 DNS (回车默认 https://94.140.14.140/dns-query): " c2
+                safe_read "  请输入备加密 DNS (留空则仅用主上游，或输入地址): " c2
                 c2=$(echo "$c2" | tr -d '[:space:]')
-                [ -z "$c2" ] && c2="https://94.140.14.140/dns-query"
-                if ! validate_upstream_format "$c2"; then
+                if [ -n "$c2" ] && ! validate_upstream_format "$c2"; then
                     echo -e "  ${RED}[Warn] 备用地址格式非法！${PLAIN}"
                     sleep 2
                     continue
                 fi
+                echo ""
+                run_deploy_core "custom" "$c1" "$c2" 0 0
+                pause_submenu
+                ;;
+            2)
+                echo ""
+                run_deploy_core "tw_pure" "" "" 0 0
+                pause_submenu
                 ;;
             *)
-                echo -e "\n${RED}[Warn] 无效选项 '${up_opt}'，请输入 0-7 之间的数字！${PLAIN}"
+                echo -e "\n${RED}[Warn] 无效选项 '${c_opt}'，请输入 0-2 之间的数字！${PLAIN}"
                 sleep 1
-                continue
                 ;;
         esac
-        echo ""
-        run_deploy_core "$mode" "$c1" "$c2" 0 0
-        pause_submenu
     done
 }
 
-# 严格 76 列宽并发测速表 (已移除停服的 Mullvad，替换为 Wikimedia DNS，修正 TWNIC 与 DNS.SB)
+# 严格 76 列宽并发测速表
 benchmark_global_upstreams() {
     echo -e "\n${DIV_BOLD}"
     echo -e " ${CYAN}全球 12 节点 DoH 并发测速 (Warm = 连接复用 | Cold = 首次握手)${PLAIN}"
@@ -2233,17 +2296,16 @@ render_menu() {
 
     local eng_str="${RED}Stopped (未运行)${PLAIN}"
     local listen_str="N/A"
-    local eng_mode="none"
-    if systemctl is-active --quiet easy-doh; then
-        eng_mode="doh"
+    local eng_mode
+    eng_mode=$(detect_engine_mode)
+    if [ "$eng_mode" = "doh" ]; then
         local bin_ver=""
         bin_ver=$(get_dnsproxy_version || true)
         eng_str="${GREEN}Active (dnsproxy ${bin_ver})${PLAIN}"
         local addrs
         addrs=$(get_yaml_list "listen-addrs" "$CONF_FILE" | paste -sd "," -)
         listen_str="${addrs:-127.0.0.1}:53 (TCP+UDP)"
-    elif [ -f /etc/systemd/resolved.conf.d/99-native-dot.conf ] && systemctl is-active --quiet systemd-resolved; then
-        eng_mode="dot"
+    elif [ "$eng_mode" = "dot" ]; then
         eng_str="${GREEN}Active (Native DoT 853)${PLAIN}"
         listen_str="127.0.0.53:53 (TCP+UDP)"
     fi
@@ -2303,7 +2365,7 @@ render_menu() {
     echo -e "  系统防护 Guards    : DNS锁[${b_lock}] | Docker[${b_dk}] | 换IP路由[${b_rt}]"
     echo -e "${DIV_THIN}"
     echo -e "  ${GREEN}[1]${PLAIN} 安装/切换地区 DoH 策略          ${GREEN}[7]${PLAIN}  全盘扫描 53 端口泄漏"
-    echo -e "  ${GREEN}[2]${PLAIN} 系统原生 DoT 急救模式           ${GREEN}[8]${PLAIN}  查看服务状态与运行日志"
+    echo -e "  ${GREEN}[2]${PLAIN} 自定义 DoH/DoT/DoQ 上游         ${GREEN}[8]${PLAIN}  查看服务状态与运行日志"
     echo -e "  ${GREEN}[3]${PLAIN} TW 动态换 IP 与内网路由         ${GREEN}[9]${PLAIN}  切换 DNS 防篡改锁 (+i)"
     echo -e "  ${GREEN}[4]${PLAIN} 修复 Docker 容器 DNS 泄漏       ${GREEN}[10]${PLAIN} 在线无损更新脚本与内核"
     echo -e "  ${GREEN}[5]${PLAIN} 实测本地 DNS 双栈解析           ${GREEN}[11]${PLAIN} 备份恢复与彻底卸载"
@@ -2322,7 +2384,7 @@ case "${1:-}" in
         for arg in "$@"; do
             case "$arg" in
                 --restart-docker) auto_restart_dk=1 ;;
-                global|tw|tw_opt|apac|apac_opt|eu|eu_opt|na|na_opt|cn|cn_opt) region_arg="$arg" ;;
+                global|tw|tw_opt|tw_pure|apac|apac_opt|eu|eu_opt|na|na_opt|cn|cn_opt) region_arg="$arg" ;;
                 *)
                     echo -e "${RED}[Error] 未知参数: ${arg}${PLAIN}"
                     show_help
@@ -2331,6 +2393,10 @@ case "${1:-}" in
             esac
         done
         run_deploy_core "$region_arg" "" "" 1 "$auto_restart_dk"
+        exit $?
+        ;;
+    --native-dot)
+        enable_native_dot
         exit $?
         ;;
     --route-isp)
@@ -2372,7 +2438,7 @@ while true; do
 
     case "$choice" in
         1) deploy_doh_wizard ;;
-        2) enable_native_dot; pause_return ;;
+        2) custom_doh_wizard ;;
         3) manage_isp_changeip ;;
         4) echo ""; fix_docker_dns 0 0; pause_return ;;
         5) test_all_dns; pause_return ;;
