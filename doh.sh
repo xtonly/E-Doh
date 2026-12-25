@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Project   : E-Doh Manager (v4.0.3 Release - Parallel DoH & Multi-Bootstrap Hardened)
+# Project   : E-Doh Manager (v4.0.4 Release - Smart Config Upgrade & Live Log Center)
 # Repo      : https://github.com/xtonly/E-Doh
 # Features  : Dual-Column TUI | Active DNS View | Custom DoH/DoT/DoQ | Rollback
 # Usage     : doh | doh --auto [global|tw|tw_pure|apac|eu|na|cn] [--restart-docker]
-#             doh --changeip | doh --route-isp | doh --test | doh --audit | doh --purge
+#             doh --reload | doh --changeip | doh --route-isp | doh --test | doh --audit | doh --purge
 # ==============================================================================
 
-VERSION="4.0.3"
+VERSION="4.0.4"
 GH_REPO="xtonly/E-Doh"
 GH_BRANCH="main"
 SCRIPT_PATH="/usr/local/bin/doh"
@@ -69,6 +69,7 @@ E-Doh Manager v${VERSION} - 本地加密 DNS (DoH/DoT/DoQ) 与网络路由管理
   doh --auto [region] [--restart-docker]   静默部署 DoH (region: global|tw|tw_pure|apac|eu|na|cn)
                                            注: 默认不强杀重启 Docker，需加 --restart-docker 显式授权
   doh --native-dot                         启用系统原生 systemd-resolved DoT (853 急救模式)
+  doh --reload                             按当前策略重生成新版配置并重启核心 (刷新当前日志视图)
   doh --route-isp                          挂载并开机固化 TW 内网换 IP 静态路由
   doh --changeip                           触发 TW 家宽 API 换 IP 并同步刷新状态
   doh --test                               查看当前生效 DNS 明细并实测双栈解析
@@ -205,6 +206,83 @@ detect_engine_mode() {
         echo "dot"
     else
         echo "none"
+    fi
+}
+
+get_config_version() {
+    [ -f "$CONF_FILE" ] || return 1
+    head -n1 "$CONF_FILE" 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 | sed 's/^v//'
+}
+
+upgrade_active_config() {
+    local silent="${1:-0}" state_line="" mode="" c1="" c2=""
+    if [ ! -f "$CONF_FILE" ] && [ ! -f "$STATE_FILE" ]; then
+        echo -e "${RED}[Error] 未检测到已部署的 E-Doh 配置，请先执行 doh --auto [region] 进行部署！${PLAIN}"
+        return 1
+    fi
+
+    [ -f "$STATE_FILE" ] && state_line=$(head -n1 "$STATE_FILE" 2>/dev/null || true)
+    case "$state_line" in
+        TW\ Local*) mode="tw_opt" ;;
+        TW\ Pure*) mode="tw_pure" ;;
+        Asia-Pacific*) mode="apac_opt" ;;
+        Europe*) mode="eu_opt" ;;
+        America*) mode="na_opt" ;;
+        Mainland*) mode="cn_opt" ;;
+        Global*) mode="global" ;;
+        Custom*)
+            mode="custom"
+            local custom_ups=() u
+            while IFS= read -r u; do
+                [ -n "$u" ] && custom_ups+=("$u")
+            done < <(get_yaml_list "upstream" "$CONF_FILE")
+            c1="${custom_ups[0]:-}"
+            c2="${custom_ups[1]:-}"
+            if [ -z "$c1" ]; then
+                echo -e "${RED}[Error] 当前策略为 Custom，但未能从 ${CONF_FILE} 读取到有效上游地址！${PLAIN}"
+                return 1
+            fi
+            ;;
+        *)
+            if [ -f "$CONF_FILE" ]; then
+                mode="global"
+                echo -e "${YELLOW}[Warn] 未识别现有策略标签 (${state_line:-空})，将按默认全球优选 (global) 重生成配置...${PLAIN}"
+            else
+                echo -e "${RED}[Error] 无法识别当前策略且缺少 ${CONF_FILE}！${PLAIN}"
+                return 1
+            fi
+            ;;
+    esac
+
+    echo -e "${CYAN}[Reload] 正在按当前策略 (${state_line:-$mode}) 重生成 v${VERSION} 配置并重启核心...${PLAIN}"
+    run_deploy_core "$mode" "$c1" "$c2" "$silent" 0
+}
+
+prompt_config_upgrade_if_needed() {
+    if ! systemctl is-active --quiet easy-doh || [ ! -f "$CONF_FILE" ]; then
+        return 0
+    fi
+    local conf_ver=""
+    conf_ver=$(get_config_version || true)
+    if [ -z "$conf_ver" ] || version_gt "$VERSION" "$conf_ver"; then
+        local pid="" cur_state="未知" upg_yn="y"
+        pid=$(systemctl show easy-doh -p MainPID --value 2>/dev/null || true)
+        [ -f "$STATE_FILE" ] && cur_state=$(head -n1 "$STATE_FILE" 2>/dev/null || echo "未知")
+        [ "${#cur_state}" -gt 52 ] && cur_state="${cur_state:0:49}..."
+
+        echo -e "\n${DIV_BOLD}"
+        echo -e " ${YELLOW}[升级提示] 检测到管理脚本已更新至 v${VERSION}，运行中配置仍为旧版！${PLAIN}"
+        echo -e "${DIV_THIN}"
+        echo -e "  运行配置版本 : ${YELLOW}v${conf_ver:-旧版}${PLAIN}  ->  当前脚本版本 : ${GREEN}v${VERSION}${PLAIN}"
+        echo -e "  当前运行进程 : ${CYAN}PID ${pid:-未知}${PLAIN}  |  当前策略 : ${CYAN}${cur_state}${PLAIN}"
+        echo -e "  重载后将按当前策略重新生成配置并重启 easy-doh，同时切换全新日志视图。"
+        echo -e "${DIV_BOLD}"
+        safe_read "  -> 是否立即按当前策略重载配置并重启核心？[Y/n]: " upg_yn || upg_yn="n"
+        if [[ ! "$upg_yn" =~ ^[Nn]$ ]]; then
+            echo ""
+            upgrade_active_config 0
+            pause_return
+        fi
     fi
 }
 
@@ -1411,7 +1489,7 @@ manage_isp_changeip() {
         dev="${gw_dev##*|}"
         cur_rt=$(ip -4 route show 100.100.101.101/32 2>/dev/null | head -n1)
 
-        if echo "$cur_rt" | grep -qiE 'dev (tun|tap|wg|utun|clash|mihomo|sing)'; then
+        if echo "$cur_rt" | grep -qiE 'dev (tun|tap|wg|utun|clash|mihomo|sing|sb-|xray|v2ray|nekoray)'; then
             rt_display="${RED}${cur_rt} [误入代理隧道 -> 请按 1 修复]${PLAIN}"
         elif echo "$cur_rt" | grep -qE '(via |dev )'; then
             rt_display="${GREEN}${cur_rt} [已保护]${PLAIN}"
@@ -2231,33 +2309,144 @@ audit_leaks() {
 }
 
 show_live_logs() {
-    echo -e "\n${DIV_BOLD}"
-    echo -e " ${CYAN}服务运行状态与日志 / Service Status & Logs${PLAIN}"
-    echo -e "${DIV_THIN}"
-    if systemctl is-active --quiet easy-doh; then
-        local inv_id
-        inv_id=$(systemctl show easy-doh -p InvocationID --value 2>/dev/null)
-        if [ -n "$inv_id" ]; then
-            journalctl _SYSTEMD_INVOCATION_ID="$inv_id" -n 30 --no-pager
-        else
-            journalctl -u easy-doh -n 30 --no-pager
-        fi
-    else
-        echo -e "  ${YELLOW}[Info] easy-doh 当前未运行，显示最近一次启动/停止历史日志：${PLAIN}"
-        echo -e "${DIV_THIN}"
-        if [ -f "$SERVICE_FILE" ]; then
-            systemctl status easy-doh --no-pager -l 2>/dev/null | head -n 12
+    while true; do
+        clear
+        echo -e "${DIV_BOLD}"
+        echo -e " ${CYAN}服务状态与交互式日志中心 / Live Log Center (InvocationID 隔离)${PLAIN}"
+        echo -e "${DIV_BOLD}"
+
+        local inv_id="" pid="" since="" conf_ver="" err_10m=0 cur_logs=""
+        local j_scope=()
+
+        if systemctl is-active --quiet easy-doh; then
+            pid=$(systemctl show easy-doh -p MainPID --value 2>/dev/null || true)
+            since=$(systemctl show easy-doh -p ActiveEnterTimestamp --value 2>/dev/null || true)
+            inv_id=$(systemctl show easy-doh -p InvocationID --value 2>/dev/null || true)
+            conf_ver=$(get_config_version || echo "旧版")
+            if [ -n "$inv_id" ]; then
+                j_scope=(_SYSTEMD_INVOCATION_ID="$inv_id")
+            else
+                j_scope=(-u easy-doh)
+            fi
+
+            err_10m=$(journalctl "${j_scope[@]}" --since "10 minutes ago" --no-pager -o cat 2>/dev/null \
+                | grep -c 'ERROR' 2>/dev/null || true)
+            [[ "$err_10m" =~ ^[0-9]+$ ]] || err_10m=0
+
+            local err_str="${GREEN}0 条${PLAIN}"
+            [ "$err_10m" -gt 0 ] && err_str="${RED}${err_10m} 条${PLAIN}"
+
+            echo -e "  运行状态 Status : ${GREEN}Active${PLAIN} (PID: ${CYAN}${pid:-未知}${PLAIN} | 配置: ${CYAN}v${conf_ver}${PLAIN})"
+            echo -e "  启动时间 Since  : ${GRAY}${since:-未知}${PLAIN}"
+            echo -e "  近10分报错数    : ${err_str}"
             echo -e "${DIV_THIN}"
-        fi
-        local hist_logs
-        hist_logs=$(journalctl -u easy-doh -n 30 --no-pager 2>/dev/null || true)
-        if [ -n "$hist_logs" ]; then
-            printf '%s\n' "$hist_logs"
+            echo -e " ${CYAN}当前实例最近 1 小时日志 (最多 20 条):${PLAIN}"
+            echo -e "${DIV_THIN}"
+
+            cur_logs=$(journalctl "${j_scope[@]}" --since "1 hour ago" -n 20 --no-pager 2>/dev/null \
+                | grep -vE '^-- (No entries|Logs begin|Journal begins)' || true)
+            if [ -n "$cur_logs" ]; then
+                printf '%s\n' "$cur_logs"
+            else
+                echo -e "${GREEN}  [OK] 当前运行实例 (PID: ${pid:-未知}) 最近 1 小时内无任何报错记录！${PLAIN}"
+            fi
         else
-            echo -e "  ${GRAY}(暂无 easy-doh 历史日志记录)${PLAIN}"
+            echo -e "  运行状态 Status : ${YELLOW}Stopped / Inactive (easy-doh 当前未运行)${PLAIN}"
+            echo -e "${DIV_THIN}"
+            if [ -f "$SERVICE_FILE" ]; then
+                systemctl status easy-doh --no-pager -l 2>/dev/null | head -n 10
+                echo -e "${DIV_THIN}"
+            fi
+            local hist_logs
+            hist_logs=$(journalctl -u easy-doh -n 15 --no-pager 2>/dev/null \
+                | grep -vE '^-- (No entries|Logs begin|Journal begins)' || true)
+            if [ -n "$hist_logs" ]; then
+                printf '%s\n' "$hist_logs"
+            else
+                echo -e "  ${GRAY}(暂无 easy-doh 历史日志记录)${PLAIN}"
+            fi
         fi
-    fi
-    echo -e "${DIV_BOLD}"
+
+        echo -e "${DIV_THIN}"
+        echo -e "  ${GREEN}[1]${PLAIN} 查看本次启动全部日志 (当前实例，最近 50 条)"
+        echo -e "  ${GREEN}[2]${PLAIN} 查看历史全部日志 (含重启前，专供排障查 Bug，最近 60 条)"
+        echo -e "  ${GREEN}[3]${PLAIN} 实时跟踪日志 (journalctl -f，按 Ctrl+C 返回)"
+        echo -e "  ${GREEN}[4]${PLAIN} 立即重启 easy-doh (刷新连接池并开启全新当前日志视图)"
+        echo -e "  ${GREEN}[R]${PLAIN} 刷新当前日志视图            ${GREEN}[0]${PLAIN} 返回主菜单 (Back)"
+        echo -e "${DIV_BOLD}"
+
+        local l_opt
+        safe_read "请选择操作编号 / Select option [0-4, R]: " l_opt || return 0
+        l_opt=$(echo "$l_opt" | tr -d '[:space:]')
+        [ -z "$l_opt" ] && continue
+
+        case "$l_opt" in
+            0) return 0 ;;
+            r|R) continue ;;
+            1)
+                echo -e "\n${DIV_BOLD}"
+                echo -e " ${CYAN}本次启动全部日志 (当前实例，最多 50 条)${PLAIN}"
+                echo -e "${DIV_THIN}"
+                if [ ${#j_scope[@]} -gt 0 ]; then
+                    local boot_logs
+                    boot_logs=$(journalctl "${j_scope[@]}" -n 50 --no-pager 2>/dev/null \
+                        | grep -vE '^-- (No entries|Logs begin|Journal begins)' || true)
+                    if [ -n "$boot_logs" ]; then
+                        printf '%s\n' "$boot_logs"
+                    else
+                        echo -e "${GREEN}  [OK] 本次启动以来暂无报错日志！${PLAIN}"
+                    fi
+                else
+                    echo -e "  ${YELLOW}[Info] easy-doh 当前未运行，无本次启动实例日志。${PLAIN}"
+                fi
+                echo -e "${DIV_BOLD}"
+                pause_submenu
+                ;;
+            2)
+                echo -e "\n${DIV_BOLD}"
+                echo -e " ${CYAN}历史全部日志 (含重启前，最多 60 条)${PLAIN}"
+                echo -e "${DIV_THIN}"
+                local all_hist
+                all_hist=$(journalctl -u easy-doh -n 60 --no-pager 2>/dev/null \
+                    | grep -vE '^-- (No entries|Logs begin|Journal begins)' || true)
+                if [ -n "$all_hist" ]; then
+                    printf '%s\n' "$all_hist"
+                else
+                    echo -e "  ${GRAY}(暂无 easy-doh 历史日志记录)${PLAIN}"
+                fi
+                echo -e "${DIV_BOLD}"
+                pause_submenu
+                ;;
+            3)
+                echo -e "\n${CYAN}  -> 正在实时跟踪 easy-doh 日志 (按 Ctrl+C 安全返回日志菜单)...${PLAIN}"
+                echo -e "${DIV_THIN}"
+                ( trap 'exit 0' INT; journalctl -u easy-doh -f -n 20 ) || true
+                echo ""
+                pause_submenu
+                ;;
+            4)
+                echo -e "\n${CYAN}  -> 正在重启 easy-doh (刷新 HTTP/2 连接池并切换全新当前日志视图)...${PLAIN}"
+                if [ ! -f "$SERVICE_FILE" ]; then
+                    echo -e "${RED}  [Error] 未检测到 ${SERVICE_FILE}，请先部署 E-Doh！${PLAIN}"
+                else
+                    systemctl restart easy-doh 2>/dev/null || true
+                    wait_dns_port "127.0.0.1" || sleep 1
+                    if systemctl is-active --quiet easy-doh && verify_dns_server "127.0.0.1"; then
+                        local new_pid=""
+                        new_pid=$(systemctl show easy-doh -p MainPID --value 2>/dev/null || true)
+                        echo -e "${GREEN}  [OK] 重启成功！新实例 PID: ${new_pid:-未知}，解析冒烟通过，日志视图已刷新。${PLAIN}"
+                    else
+                        echo -e "${RED}  [Error] 重启后 easy-doh 状态或本地 127.0.0.1:53 冒烟异常，请按 [2] 查看历史日志排查！${PLAIN}"
+                    fi
+                fi
+                sleep 1.2
+                ;;
+            *)
+                echo -e "\n${RED}[Warn] 无效选项 '${l_opt}'，请输入 0-4 或 R！${PLAIN}"
+                sleep 1
+                ;;
+        esac
+    done
 }
 
 toggle_resolv_lock() {
@@ -2669,6 +2858,11 @@ render_menu() {
     eng_mode=$(detect_engine_mode)
     if [ "$eng_mode" = "doh" ]; then
         eng_str="${GREEN}Active (dnsproxy ${cur_bin})${PLAIN}"
+        local conf_ver=""
+        conf_ver=$(get_config_version || true)
+        if [ -z "$conf_ver" ] || version_gt "$VERSION" "$conf_ver"; then
+            eng_str="${eng_str} ${YELLOW}[配置旧:v${conf_ver:-?}]${PLAIN}"
+        fi
         local addrs
         addrs=$(get_yaml_list "listen-addrs" "$CONF_FILE" | paste -sd "," -)
         listen_str="${addrs:-127.0.0.1}:53 (TCP+UDP)"
@@ -2711,7 +2905,7 @@ render_menu() {
     local b_rt="${GRAY}未启用${PLAIN}"
     local rt_line
     rt_line=$(ip -4 route show 100.100.101.101/32 2>/dev/null | head -n1)
-    if echo "$rt_line" | grep -qiE 'dev (tun|tap|wg|utun|clash|mihomo|sing)'; then
+    if echo "$rt_line" | grep -qiE 'dev (tun|tap|wg|utun|clash|mihomo|sing|sb-|xray|v2ray|nekoray)'; then
         b_rt="${RED}误入隧道${PLAIN}"
     elif echo "$rt_line" | grep -qE '(via |dev )'; then
         b_rt="${GREEN}已挂载${PLAIN}"
@@ -2767,6 +2961,10 @@ case "${1:-}" in
         enable_native_dot 0
         exit $?
         ;;
+    --reload)
+        upgrade_active_config 1
+        exit $?
+        ;;
     --route-isp)
         enable_isp_route && test_isp_api_port
         exit $?
@@ -2797,6 +2995,7 @@ esac
 
 bootstrap_self "$@"
 [ -t 0 ] && read -t 0.1 -n 10000 _discard 2>/dev/null || true
+prompt_config_upgrade_if_needed
 
 while true; do
     render_menu
@@ -2812,7 +3011,7 @@ while true; do
         5) test_all_dns; pause_return ;;
         6) benchmark_global_upstreams; pause_return ;;
         7) audit_leaks; pause_return ;;
-        8) show_live_logs; pause_return ;;
+        8) show_live_logs ;;
         9) toggle_resolv_lock; pause_return ;;
         10) update_self_and_core ;;
         11) uninstall_all ;;
