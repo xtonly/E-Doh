@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Project   : E-Doh Manager (v4.0.2 Release - Production Hardened)
+# Project   : E-Doh Manager (v4.0.3 Release - Parallel DoH & Multi-Bootstrap Hardened)
 # Repo      : https://github.com/xtonly/E-Doh
 # Features  : Dual-Column TUI | Active DNS View | Custom DoH/DoT/DoQ | Rollback
 # Usage     : doh | doh --auto [global|tw|tw_pure|apac|eu|na|cn] [--restart-docker]
 #             doh --changeip | doh --route-isp | doh --test | doh --audit | doh --purge
 # ==============================================================================
 
-VERSION="4.0.2"
+VERSION="4.0.3"
 GH_REPO="xtonly/E-Doh"
 GH_BRANCH="main"
 SCRIPT_PATH="/usr/local/bin/doh"
@@ -142,17 +142,21 @@ get_dnsproxy_version() {
     "$BIN_PATH" --version 2>&1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1
 }
 
+has_dns_a() {
+    local domain="$1" tout="${2:-2}"
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$tout" getent ahostsv4 "$domain" >/dev/null 2>&1
+    else
+        getent ahostsv4 "$domain" >/dev/null 2>&1
+    fi
+}
+
 fetch_latest_dnsproxy_ver() {
     local fast="${1:-1}" ctime="6" mtime="10" ver=""
-    local gh_res=() api_res=() gh_ip="" api_ip="" dns_ok=0
+    local gh_res=() api_res=() gh_ip="" api_ip=""
     [ "$fast" -eq 1 ] && ctime="2" && mtime="3.5"
 
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 1.5 getent ahostsv4 github.com >/dev/null 2>&1 && dns_ok=1
-    else
-        getent ahostsv4 github.com >/dev/null 2>&1 && dns_ok=1
-    fi
-    if [ "$dns_ok" -eq 0 ]; then
+    if ! has_dns_a "github.com" 1.5; then
         gh_ip=$(doh_lookup_ip "github.com" || true)
         [ -z "$gh_ip" ] && gh_ip="140.82.114.4"
         gh_res=(--resolve "github.com:443:${gh_ip}")
@@ -163,13 +167,7 @@ fetch_latest_dnsproxy_ver() {
         | grep -i '^location:' | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
 
     if [ -z "$ver" ] && [ "$fast" -eq 0 ]; then
-        dns_ok=0
-        if command -v timeout >/dev/null 2>&1; then
-            timeout 1.5 getent ahostsv4 api.github.com >/dev/null 2>&1 && dns_ok=1
-        else
-            getent ahostsv4 api.github.com >/dev/null 2>&1 && dns_ok=1
-        fi
-        if [ "$dns_ok" -eq 0 ]; then
+        if ! has_dns_a "api.github.com" 1.5; then
             api_ip=$(doh_lookup_ip "api.github.com" || true)
             [ -z "$api_ip" ] && api_ip="140.82.114.6"
             api_res=(--resolve "api.github.com:443:${api_ip}")
@@ -254,6 +252,11 @@ is_ipv4() {
     awk -F. '{exit !($1<=255 && $2<=255 && $3<=255 && $4<=255)}' <<< "$ip"
 }
 
+is_ipv6() {
+    local ip="$1"
+    [[ "$ip" == *:* ]] && [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]]
+}
+
 # 严格校验是否为真实公网 IPv4 (剔除内网、回环、CGNAT、链路本地、组播保留段)
 is_public_ipv4() {
     local ip="$1"
@@ -269,11 +272,7 @@ is_public_ipv4() {
 }
 
 local_dns_ok() {
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 1.2 getent ahostsv4 example.com >/dev/null 2>&1
-    else
-        getent ahostsv4 example.com >/dev/null 2>&1
-    fi
+    has_dns_a "example.com" 1.2
 }
 
 doh_json_query() {
@@ -313,7 +312,7 @@ doh_lookup_ip() {
 # 提取物理主网卡、内网网关与本机网卡 IPv4 (排除代理 TUN/WG、容器网卡与黑洞路由)
 get_wan_info() {
     local line gw="" dev="" src=""
-    local virt_re='dev (tun|tap|wg|utun|docker|br-|veth|tailscale|clash|mihomo|sing|meta|warp|cfwarp)'
+    local virt_re='dev (tun|tap|wg|utun|docker|br-|veth|tailscale|clash|mihomo|sing|meta|warp|cfwarp|sb-|xray|v2ray|nekoray)'
     local bad_re='^(unreachable|prohibit|blackhole|throw)[[:space:]]'
     line=$(ip -4 route show table main default 2>/dev/null | grep -vE "$bad_re" | grep -ivE "$virt_re" | grep 'dev ' | head -n1)
     if [ -z "$line" ]; then
@@ -408,17 +407,29 @@ validate_upstream_format() {
 }
 
 probe_doh_alive() {
-    local url="$1" b_ip="${2:-}" hostport host port rip="" res_arg=() out code size ctype json_ep="" query_sep="?"
+    local url="$1" b_ip="${2:-}" hostport host port rip="" res_arg=() curl_ip_flag=(-4) out code size ctype json_ep="" query_sep="?"
     hostport="${url#https://}"
     hostport="${hostport%%/*}"
     hostport="${hostport%%\?*}"
-    host="${hostport%%:*}"
-    port="${hostport##*:}"
-    [ "$port" = "$hostport" ] && port="443"
+    if [[ "$hostport" == \[*\]* ]]; then
+        host="${hostport#\[}"
+        host="${host%%\]*}"
+        if [[ "$hostport" == *\]:* ]]; then
+            port="${hostport##*\]:}"
+        else
+            port="443"
+        fi
+    else
+        host="${hostport%%:*}"
+        port="${hostport##*:}"
+        [ "$port" = "$hostport" ] && port="443"
+    fi
     [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
     [[ "$url" == *"?"* ]] && query_sep="&"
 
-    if ! is_ipv4 "$host"; then
+    if is_ipv6 "$host"; then
+        curl_ip_flag=()
+    elif ! is_ipv4 "$host"; then
         case "$b_ip" in
             1.1.1.1|1.0.0.1) json_ep="https://${b_ip}/dns-query" ;;
             8.8.8.8|8.8.4.4|223.5.5.5|223.6.6.6) json_ep="https://${b_ip}/resolve" ;;
@@ -430,7 +441,7 @@ probe_doh_alive() {
         [ -n "$rip" ] && res_arg=(--resolve "${host}:${port}:${rip}")
     fi
 
-    out=$(curl -4 --noproxy "*" -s -o /dev/null "${res_arg[@]}" --connect-timeout 1.5 --max-time 2.5 \
+    out=$(curl "${curl_ip_flag[@]}" --noproxy "*" -s -o /dev/null "${res_arg[@]}" --connect-timeout 1.5 --max-time 2.5 \
         -H "accept: application/dns-message" \
         -w "%{http_code} %{size_download} %{content_type}" \
         "${url}${query_sep}dns=${Q_WIRE}" 2>/dev/null | tr -d '\000')
@@ -453,16 +464,26 @@ probe_upstream_alive() {
             hostport="${url#tls://}"
             hostport="${hostport%%/*}"
             hostport="${hostport%%\?*}"
-            host="${hostport%%:*}"
-            port="${hostport##*:}"
-            [ "$port" = "$hostport" ] && port="853"
+            if [[ "$hostport" == \[*\]* ]]; then
+                host="${hostport#\[}"
+                host="${host%%\]*}"
+                if [[ "$hostport" == *\]:* ]]; then
+                    port="${hostport##*\]:}"
+                else
+                    port="853"
+                fi
+            else
+                host="${hostport%%:*}"
+                port="${hostport##*:}"
+                [ "$port" = "$hostport" ] && port="853"
+            fi
             [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
-            if is_ipv4 "$host"; then
+            if is_ipv4 "$host" || is_ipv6 "$host"; then
                 target_ip="$host"
             else
                 target_ip=$(doh_lookup_ip "$host" || true)
             fi
-            is_ipv4 "$target_ip" || return 1
+            is_ipv4 "$target_ip" || is_ipv6 "$target_ip" || return 1
             if command -v timeout >/dev/null 2>&1; then
                 timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$target_ip" "$port" 2>/dev/null
             else
@@ -478,14 +499,23 @@ probe_upstream_alive() {
     esac
 }
 
-pick_best_bootstrap() {
-    local prefer="$1"
-    # 仅允许真正具备静态 Anycast IP + 官方 TLS IP SAN 证书的 5 大底座
-    local candidates=("$prefer" "8.8.8.8" "1.1.1.1" "9.9.9.11" "94.140.14.140" "223.5.5.5")
-    local seen="" ip out code size
+pick_best_bootstraps() {
+    local prefer="$1" mode="${2:-global}"
+    local candidates=()
+    # 仅允许真正具备静态 Anycast IP + 官方 TLS IP SAN 证书的底座节点
+    case "$mode" in
+        cn|cn_opt)
+            candidates=("$prefer" "223.5.5.5" "223.6.6.6" "94.140.14.140" "1.1.1.1" "8.8.8.8")
+            ;;
+        *)
+            candidates=("$prefer" "1.1.1.1" "8.8.8.8" "9.9.9.11" "94.140.14.140" "223.5.5.5")
+            ;;
+    esac
+
+    local seen="" ip out code size picked=()
     for ip in "${candidates[@]}"; do
         case "$ip" in
-            1.1.1.1|8.8.8.8|9.9.9.11|94.140.14.140|223.5.5.5) ;;
+            1.1.1.1|8.8.8.8|9.9.9.11|94.140.14.140|223.5.5.5|223.6.6.6) ;;
             *) continue ;;
         esac
         [[ "$seen" == *"|$ip|"* ]] && continue
@@ -495,25 +525,24 @@ pick_best_bootstrap() {
             "https://${ip}/dns-query?dns=${Q_WIRE}" 2>/dev/null | tr -d '\000')
         read -r code size <<< "$out"
         if [ "$code" = "200" ] && [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -ge 12 ]; then
-            echo "$ip"
-            return 0
+            picked+=("$ip")
+            [ ${#picked[@]} -ge 3 ] && break
         fi
     done
-    echo "94.140.14.140"
+
+    if [ ${#picked[@]} -eq 0 ]; then
+        printf '%s\n' "94.140.14.140" "1.1.1.1" "8.8.8.8"
+    else
+        printf '%s\n' "${picked[@]}"
+    fi
 }
 
 fetch_remote_script() {
-    local target="$1" url fetch_url host rip res_arg=() dns_ok=0
+    local target="$1" url fetch_url host rip res_arg=()
     for url in "${RAW_URLS[@]}"; do
         host=$(echo "$url" | awk -F/ '{print $3}')
         res_arg=()
-        dns_ok=0
-        if command -v timeout >/dev/null 2>&1; then
-            timeout 2 getent ahostsv4 "$host" >/dev/null 2>&1 && dns_ok=1
-        else
-            getent ahostsv4 "$host" >/dev/null 2>&1 && dns_ok=1
-        fi
-        if [ "$dns_ok" -eq 0 ]; then
+        if ! has_dns_a "$host" 2; then
             rip=$(doh_lookup_ip "$host" || true)
             [ -n "$rip" ] && res_arg=(--resolve "${host}:443:${rip}")
         fi
@@ -659,7 +688,7 @@ q = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + labels + b'\x00\x01\x0
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(tout)
 s.sendto(q, (srv, 53))
-data, _ = s.recvfrom(1024)
+data, _ = s.recvfrom(4096)
 assert len(data) >= 12 and data[0:2] == b'\x12\x34' and (data[2] & 0x80) and (data[3] & 0x0f) == 0
 
 qdcount, ancount = struct.unpack('!HH', data[4:8])
@@ -715,12 +744,14 @@ PY_DNS
 }
 
 verify_dns_server() {
-    local target_dns="${1:-127.0.0.1}" attempt rc=0
+    local target_dns="${1:-127.0.0.1}" attempt test_domain rc=0
     local target_re="${target_dns//./\\.}"
 
     for attempt in 1 2; do
+        test_domain="example.com"
+        [ "$attempt" -eq 2 ] && test_domain="cloudflare.com"
         rc=0
-        query_dns_a "$target_dns" "example.com" 3 >/dev/null || rc=$?
+        query_dns_a "$target_dns" "$test_domain" 3 >/dev/null || rc=$?
         if [ "$rc" -eq 0 ]; then
             return 0
         elif [ "$rc" -eq 2 ]; then
@@ -822,7 +853,7 @@ rollback_prev_state() {
                 cp -f "${ROLLBACK_DIR}/99-easy-doh.conf" /etc/systemd/resolved.conf.d/99-easy-doh.conf
             fi
             systemctl restart easy-doh 2>/dev/null || true
-            sleep 1
+            wait_dns_port "127.0.0.1" || sleep 1
             if systemctl is-active --quiet easy-doh && verify_dns_server "127.0.0.1"; then
                 echo -e "${GREEN}  -> [回滚成功] 已恢复至原先运行的 E-Doh 策略，本机解析正常！${PLAIN}"
             else
@@ -896,7 +927,7 @@ install_binary() {
     [ "$arch" = "unsupported" ] && echo -e "${RED}[Error] 不支持的架构 / Unsupported arch: $(uname -m)${PLAIN}" && return 1
 
     echo -e "${CYAN}  -> 正在查询 GitHub 最新 dnsproxy 版本...${PLAIN}"
-    if ! getent ahostsv4 github.com >/dev/null 2>&1; then
+    if ! has_dns_a "github.com" 2; then
         gh_ip=$(doh_lookup_ip "github.com" || true); [ -z "$gh_ip" ] && gh_ip="140.82.114.4"
         dl_res+=(--resolve "github.com:443:${gh_ip}")
     fi
@@ -915,11 +946,11 @@ install_binary() {
     fi
     [ -z "$ver" ] && ver="$FALLBACK_DNSPROXY_VER"
 
-    if ! getent ahostsv4 objects.githubusercontent.com >/dev/null 2>&1; then
+    if ! has_dns_a "objects.githubusercontent.com" 2; then
         obj_ip=$(doh_lookup_ip "objects.githubusercontent.com" || true)
         [ -n "$obj_ip" ] && dl_res+=(--resolve "objects.githubusercontent.com:443:${obj_ip}")
     fi
-    if ! getent ahostsv4 release-assets.githubusercontent.com >/dev/null 2>&1; then
+    if ! has_dns_a "release-assets.githubusercontent.com" 2; then
         rel_ip=$(doh_lookup_ip "release-assets.githubusercontent.com" || true)
         [ -n "$rel_ip" ] && dl_res+=(--resolve "release-assets.githubusercontent.com:443:${rel_ip}")
     fi
@@ -963,7 +994,7 @@ install_binary() {
 }
 
 check_and_free_port_53() {
-    local listeners other_procs
+    local listeners other_procs dip="" dip_re="" addr_re
     listeners=$(ss -tulnp 2>/dev/null | awk 'NR>1 && $5 ~ /:53$/' | grep -v '"dnsproxy"' || true)
     [ -z "$listeners" ] && return 0
 
@@ -980,7 +1011,13 @@ RES_EOF
         listeners=$(ss -tulnp 2>/dev/null | awk 'NR>1 && $5 ~ /:53$/' | grep -v '"dnsproxy"' || true)
     fi
 
-    other_procs=$(echo "$listeners" | awk '$5 ~ /^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::1\])(%[^:]+)?:53$/' || true)
+    dip=$(get_docker_ip)
+    addr_re='127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::1\]'
+    if [ -n "$dip" ]; then
+        dip_re="${dip//./\.}"
+        addr_re="${addr_re}|${dip_re}"
+    fi
+    other_procs=$(echo "$listeners" | ADDR_RE="$addr_re" awk '$5 ~ ("^(" ENVIRON["ADDR_RE"] ")(%[^:]+)?:53$")' || true)
     if [ -n "$other_procs" ]; then
         echo -e "${RED}[Error] 53 端口正被以下非本服务进程占用，无法启动 E-Doh：${PLAIN}"
         echo "$other_procs" | sed 's/^/  /'
@@ -1003,8 +1040,9 @@ write_doh_config() {
             pref_boot="8.8.8.8"
             candidates=(
                 "HiNet|https://dns.hinet.net/dns-query"
-                "Google|https://8.8.8.8/dns-query"
                 "CF|https://1.1.1.1/dns-query"
+                "Google|https://8.8.8.8/dns-query"
+                "TWNIC|https://dns.twnic.tw/dns-query"
                 "AdGuard|https://94.140.14.140/dns-query"
                 "DNS.SB|https://doh.dns.sb/dns-query"
             )
@@ -1087,9 +1125,15 @@ write_doh_config() {
             ;;
     esac
 
-    echo -e "${CYAN}  -> 正在探测当前机器可用 Bootstrap 与存活上游 (自动剔除黑洞节点)...${PLAIN}"
-    local boot_ip
-    boot_ip=$(pick_best_bootstrap "$pref_boot")
+    echo -e "${CYAN}  -> 正在探测当前机器可用多节点 Bootstrap 与存活上游 (自动剔除黑洞节点)...${PLAIN}"
+    local boot_ips=() bip boot_ip boot_str
+    while IFS= read -r bip; do
+        [ -n "$bip" ] && boot_ips+=("$bip")
+    done < <(pick_best_bootstraps "$pref_boot" "$mode")
+    [ ${#boot_ips[@]} -eq 0 ] && boot_ips=("94.140.14.140" "1.1.1.1" "8.8.8.8")
+    boot_ip="${boot_ips[0]}"
+    boot_str=$(printf "%s, " "${boot_ips[@]}")
+    boot_str="${boot_str%, }"
 
     local alive_urls=() alive_names=() dead_names=() item n_tag n_url
     for item in "${candidates[@]}"; do
@@ -1099,17 +1143,14 @@ write_doh_config() {
         if probe_upstream_alive "$n_url" "$boot_ip"; then
             alive_urls+=("$n_url")
             alive_names+=("$n_tag")
+            # 预设模式凑齐 3 个高质量存活节点即止，避免 parallel 模式过多重复扇出
+            if [[ "$mode" != "custom" && "$mode" != "tw_pure" ]] && [ ${#alive_urls[@]} -ge 3 ]; then
+                break
+            fi
         else
             dead_names+=("$n_tag")
         fi
     done
-
-    if [[ "$mode" = "tw" || "$mode" = "tw_opt" ]] && [ ${#alive_urls[@]} -lt 2 ]; then
-        if probe_doh_alive "https://dns.twnic.tw/dns-query" "$boot_ip"; then
-            alive_urls+=("https://dns.twnic.tw/dns-query")
-            alive_names+=("TWNIC")
-        fi
-    fi
 
     if [ ${#dead_names[@]} -gt 0 ]; then
         local dead_str
@@ -1140,10 +1181,10 @@ write_doh_config() {
         joined_names="${joined_names% / }"
     fi
     echo "${group_label} (${joined_names})" > "$STATE_FILE"
-    echo -e "${GREEN}  -> 已启用存活节点: ${joined_names} (Bootstrap: ${boot_ip})${PLAIN}"
+    echo -e "${GREEN}  -> 已启用存活节点: ${joined_names} (Bootstrap: ${boot_str})${PLAIN}"
 
     cat << YAML_EOF > "$CONF_FILE"
-# E-Doh Config v${VERSION} (Auto-Pruned Healthy Upstreams)
+# E-Doh Config v${VERSION} (Parallel DoH & Multi-Bootstrap Hardened)
 listen-addrs:
   - "127.0.0.1"
 YAML_EOF
@@ -1152,25 +1193,32 @@ YAML_EOF
     cat << YAML_BODY >> "$CONF_FILE"
 listen-ports:
   - 53
-upstream-mode: load_balance
+upstream-mode: parallel
 cache: true
 cache-size: 4194304
 cache-optimistic: true
-timeout: 3s
+timeout: 2s
 bootstrap:
-  - "https://${boot_ip}/dns-query"
-upstream:
 YAML_BODY
 
+    for bip in "${boot_ips[@]}"; do
+        echo "  - \"https://${bip}/dns-query\"" >> "$CONF_FILE"
+    done
+
+    echo "upstream:" >> "$CONF_FILE"
     for u in "${alive_urls[@]}"; do
         echo "  - \"${u}\"" >> "$CONF_FILE"
     done
 
-    cat << YAML_FB >> "$CONF_FILE"
-fallback:
-  - "https://${boot_ip}/dns-query"
-  - "tls://${boot_ip}:853"
-YAML_FB
+    # 倒序写入异构厂商 DoT 853，脱离故障 HTTP/2 连接池形成真正兜底
+    echo "fallback:" >> "$CONF_FILE"
+    local i
+    for ((i=${#boot_ips[@]} - 1; i>=0; i--)); do
+        echo "  - \"tls://${boot_ips[$i]}:853\"" >> "$CONF_FILE"
+    done
+    if [ ${#boot_ips[@]} -eq 1 ]; then
+        echo "  - \"https://${boot_ips[0]}/dns-query\"" >> "$CONF_FILE"
+    fi
 }
 
 # ==============================================================================
@@ -1196,9 +1244,10 @@ enable_isp_route() {
     mkdir -p "$WORK_DIR"
     cat << RT_SH > "$ROUTE_HELPER"
 #!/usr/bin/env bash
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 FALLBACK_GW="${gw}"
 FALLBACK_DEV="${dev}"
-VIRT_RE='dev (tun|tap|wg|utun|docker|br-|veth|tailscale|clash|mihomo|sing|meta|warp|cfwarp)'
+VIRT_RE='dev (tun|tap|wg|utun|docker|br-|veth|tailscale|clash|mihomo|sing|meta|warp|cfwarp|sb-|xray|v2ray|nekoray)'
 BAD_RE='^(unreachable|prohibit|blackhole|throw)[[:space:]]'
 
 case "\${1:-start}" in
@@ -1324,6 +1373,7 @@ trigger_isp_changeip() {
 
     if systemctl is-active --quiet easy-doh; then
         systemctl restart easy-doh 2>/dev/null || true
+        wait_dns_port "127.0.0.1" || sleep 1
     fi
 
     invalidate_ip_cache
@@ -1431,6 +1481,7 @@ ${pre_line}
 ExecStart=${BIN_PATH} --config-path=${CONF_FILE}
 Restart=always
 RestartSec=2
+TimeoutStopSec=5
 LimitNOFILE=65535
 
 [Install]
@@ -1440,7 +1491,7 @@ SVC_EOF
     systemctl daemon-reload
     systemctl enable easy-doh >/dev/null 2>&1
     systemctl restart easy-doh
-    sleep 1
+    wait_dns_port "127.0.0.1" || sleep 1
 
     if ! systemctl is-active --quiet easy-doh; then
         echo -e "${RED}[Error] 新配置启动失败！请按 [8] 查看详细报错日志。${PLAIN}"
@@ -1518,7 +1569,7 @@ fix_docker_dns() {
             return 1
         fi
         systemctl restart easy-doh
-        sleep 1
+        wait_dns_port "127.0.0.1" || sleep 1
         if ! systemctl is-active --quiet easy-doh; then
             echo -e "${RED}[Error] 追加 Docker 网桥监听 IP (${dip}) 后 easy-doh 启动失败，已自动回滚 config.yaml！${PLAIN}"
             mv -f "${CONF_FILE}.dk_bak" "$CONF_FILE"
@@ -1697,15 +1748,20 @@ enable_native_dot() {
     fi
 
     backup_configs
-    local had_easy_conf=0 was_res_active=0 was_res_enabled=0
+    local had_easy_conf=0 was_res_active=0 was_res_enabled=0 prev_dot_bak=""
+    local dot_conf="/etc/systemd/resolved.conf.d/99-native-dot.conf"
     [ -f /etc/systemd/resolved.conf.d/99-easy-doh.conf ] && had_easy_conf=1
     systemctl is-active --quiet systemd-resolved && was_res_active=1
     systemctl is-enabled --quiet systemd-resolved 2>/dev/null && was_res_enabled=1
+    if [ -f "$dot_conf" ]; then
+        prev_dot_bak=$(mktemp /tmp/edoh_dot_bak.XXXXXX)
+        cp -f "$dot_conf" "$prev_dot_bak"
+    fi
 
     echo -e "${CYAN}  -> 正在启动 systemd-resolved DoT (853) 并进行真实解析冒烟测试...${PLAIN}"
     rm -f /etc/systemd/resolved.conf.d/99-easy-doh.conf
     mkdir -p /etc/systemd/resolved.conf.d
-    cat << 'DOT_EOF' > /etc/systemd/resolved.conf.d/99-native-dot.conf
+    cat << 'DOT_EOF' > "$dot_conf"
 [Resolve]
 DNS=94.140.14.140#unfiltered.adguard-dns.com 185.222.222.222#dot.sb 1.1.1.1#cloudflare-dns.com
 FallbackDNS=8.8.8.8#dns.google 101.101.101.101#dns.twnic.tw
@@ -1720,7 +1776,11 @@ DOT_EOF
     if ! systemctl is-active --quiet systemd-resolved || ! verify_dns_server "127.0.0.53"; then
         echo -e "${RED}[Error] 原生 DoT (127.0.0.53 -> 853 端口) 启动或解析冒烟失败 (可能机房封锁了 853 端口)！${PLAIN}"
         echo -e "${YELLOW}  -> [无损回滚] 正在撤销 DoT 配置，原 DNS 服务全程未中断...${PLAIN}"
-        rm -f /etc/systemd/resolved.conf.d/99-native-dot.conf
+        if [ -n "$prev_dot_bak" ] && [ -f "$prev_dot_bak" ]; then
+            mv -f "$prev_dot_bak" "$dot_conf"
+        else
+            rm -f "$dot_conf"
+        fi
         if [ "$had_easy_conf" -eq 1 ]; then
             cat << 'RES_EOF' > /etc/systemd/resolved.conf.d/99-easy-doh.conf
 [Resolve]
@@ -1737,6 +1797,8 @@ RES_EOF
         fi
         return 1
     fi
+
+    [ -n "$prev_dot_bak" ] && rm -f "$prev_dot_bak"
 
     systemctl stop easy-doh 2>/dev/null || true
     systemctl disable easy-doh 2>/dev/null || true
@@ -1832,7 +1894,7 @@ deploy_doh_wizard() {
         echo -e "  当前策略 : ${CYAN}${cur_up}${PLAIN}"
         echo -e "${DIV_THIN}"
         echo -e "  ${GREEN}[1]${PLAIN} 全球自动优选 (Global)   : Quad9-ECS / CF / Google / DNS.SB / AdGuard"
-        echo -e "  ${GREEN}[2]${PLAIN} 台湾本土优化 (Taiwan)   : HiNet / Google / CF / AdGuard + 换IP路由"
+        echo -e "  ${GREEN}[2]${PLAIN} 台湾本土优化 (Taiwan)   : HiNet / CF / Google / TWNIC + 换IP路由"
         echo -e "  ${GREEN}[3]${PLAIN} 亚太新港日组 (APAC)     : DNS.SB / AdGuard / 日本IIJ / CF / Google"
         echo -e "  ${GREEN}[4]${PLAIN} 欧洲隐私专线 (Europe)   : Quad9-ECS / CF / Wikimedia / DNS.SB"
         echo -e "  ${GREEN}[5]${PLAIN} 北美极速专线 (America)  : Quad9-ECS / CF / OpenDNS / ControlD"
@@ -1879,7 +1941,7 @@ custom_doh_wizard() {
         echo -e "  上游策略 Upstream  : ${CYAN}${cur_up}${PLAIN}"
         print_active_dns_panel "$eng_mode"
         echo -e "${DIV_THIN}"
-        echo -e "  ${GREEN}[1]${PLAIN} 手动输入上游 1 / 上游 2 (负载均衡: https:// | tls:// | quic:// | h3://)"
+        echo -e "  ${GREEN}[1]${PLAIN} 手动输入上游 1 / 上游 2 (并发竞速: https:// | tls:// | quic:// | h3://)"
         echo -e "  ${GREEN}[2]${PLAIN} 纯台湾本土组合 (TW Pure) : 仅 HiNet + TWNIC，零海外分流"
         echo -e "  ${GREEN}[0]${PLAIN} 返回主菜单 (Back)"
         echo -e "${DIV_THIN}"
@@ -1908,7 +1970,7 @@ custom_doh_wizard() {
                     sleep 2
                     continue
                 fi
-                safe_read "  请输入上游 2 加密 DNS (负载均衡，留空则仅用单个上游): " c2 || return 0
+                safe_read "  请输入上游 2 加密 DNS (并发竞速，留空则仅用单个上游): " c2 || return 0
                 c2=$(echo "$c2" | tr -d '[:space:]')
                 if [ -n "$c2" ] && ! validate_upstream_format "$c2"; then
                     echo -e "  ${RED}[Warn] 上游 2 地址格式非法！${PLAIN}"
@@ -1960,7 +2022,7 @@ benchmark_global_upstreams() {
 
     local tmp_dir pids=() idx=0 item
     tmp_dir=$(mktemp -d /tmp/doh_bench.XXXXXX)
-    trap 'kill "${pids[@]}" 2>/dev/null || true; rm -rf "$tmp_dir"; trap - INT TERM; echo ""; return 130' INT TERM
+    trap '[ ${#pids[@]} -gt 0 ] && kill "${pids[@]}" 2>/dev/null || true; rm -rf "$tmp_dir"; trap - INT TERM; echo ""; return 130' INT TERM
 
     for item in "${nodes[@]}"; do
         idx=$((idx + 1))
@@ -2032,7 +2094,7 @@ show_active_dns_detail() {
         while IFS= read -r u; do
             [ -z "$u" ] && continue
             host=$(extract_dns_host "$u")
-            if is_ipv4 "$host"; then
+            if is_ipv4 "$host" || is_ipv6 "$host"; then
                 printf "    - ${GREEN}%-44s${PLAIN} ${GRAY}[纯 IP]${PLAIN}\n" "$u"
             else
                 if command -v timeout >/dev/null 2>&1; then
@@ -2069,11 +2131,19 @@ test_all_dns() {
     for domain in "google.com" "cloudflare.com" "github.com"; do
         local t1 t2 ms v4 v6 v6_short=""
         t1=$(now_ms)
-        v4=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | head -n1)
+        if command -v timeout >/dev/null 2>&1; then
+            v4=$(timeout 4 getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | head -n1)
+        else
+            v4=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | head -n1)
+        fi
         t2=$(now_ms)
         ms=$((t2 - t1))
         [ "$ms" -lt 0 ] && ms=0
-        v6=$(getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1}' | grep -v '^::ffff:' | head -n1)
+        if command -v timeout >/dev/null 2>&1; then
+            v6=$(timeout 4 getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1}' | grep -v '^::ffff:' | head -n1)
+        else
+            v6=$(getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1}' | grep -v '^::ffff:' | head -n1)
+        fi
         if [ -n "$v6" ]; then
             [ "${#v6}" -gt 22 ] && v6="${v6:0:20}.."
             v6_short="| ${v6}"
@@ -2117,8 +2187,13 @@ audit_leaks() {
         local c cname cdns ext
         for c in $(docker ps -q); do
             cname=$(docker inspect -f '{{.Name}} ({{.HostConfig.NetworkMode}})' "$c" | sed 's#^/##')
-            cdns=$(docker exec "$c" grep '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | paste -sd "," -)
-            ext=$(docker exec "$c" grep 'ExtServers' /etc/resolv.conf 2>/dev/null || true)
+            if command -v timeout >/dev/null 2>&1; then
+                cdns=$(timeout 2 docker exec "$c" grep '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | paste -sd "," -)
+                ext=$(timeout 2 docker exec "$c" grep 'ExtServers' /etc/resolv.conf 2>/dev/null || true)
+            else
+                cdns=$(docker exec "$c" grep '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | paste -sd "," -)
+                ext=$(docker exec "$c" grep 'ExtServers' /etc/resolv.conf 2>/dev/null || true)
+            fi
             printf "     - %-28s -> %s %s\n" "$cname" "${cdns:-未知}" "$ext"
         done
     fi
@@ -2130,6 +2205,7 @@ audit_leaks() {
         --include='*.toml' --include='*.conf' --include='*.ini' --include='*.service' \
         --exclude-dir=easy-doh --exclude-dir=docker --exclude-dir=containerd \
         --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=cache --exclude-dir=logs --exclude-dir=log \
+        --exclude-dir=.cache --exclude-dir=.local --exclude-dir=.npm --exclude-dir=venv \
         '(^|[^0-9.])(1\.1\.1\.1|8\.8\.8\.8|8\.8\.4\.4|9\.9\.9\.9|168\.95\.1\.1|139\.175\.[0-9]+\.[0-9]+|10\.30\.[0-9]+\.[0-9]+)([^0-9.]|$)' \
         /etc/ /opt/ /root/ /usr/local/etc/ 2>/dev/null \
         | grep -vE '/usr/local/bin/doh|edoh-isp-route|99-native-dot|\.bak|\.orig|/etc/hosts|/etc/resolv\.conf|https://|tls://|quic://|h3://|sdns://' \
@@ -2145,7 +2221,7 @@ audit_leaks() {
     dip=$(get_docker_ip)
     dip_re="${dip:-172.17.0.1}"
     dip_re="${dip_re//./\\.}"
-    live_53=$(ss -tunap 2>/dev/null | awk -v dre="$dip_re" 'NR>1 && $6 ~ /:53$/ && $6 !~ ("^(127\\.0\\.0\\.|\\[::1\\]|" dre "):")' || true)
+    live_53=$(ss -tunap 2>/dev/null | awk -v dre="$dip_re" 'NR>1 && $6 ~ /:53$/ && $6 !~ ("^(127\\.0\\.0\\.|\\[::1\\]|\\[::ffff:127\\.0\\.0\\.|" dre "):")' || true)
     if [ -z "$live_53" ]; then
         echo -e "     ${GREEN}[OK] 完美！当前没有任何进程向公网 53 端口发起连接。${PLAIN}"
     else
@@ -2247,7 +2323,7 @@ update_self_and_core() {
                         new_bin_ver=$(get_dnsproxy_version || true)
                         if [ "$old_bin_ver" != "$new_bin_ver" ] && [ "$was_active" -eq 1 ]; then
                             systemctl restart easy-doh
-                            sleep 1
+                            wait_dns_port "127.0.0.1" || sleep 1
                             if systemctl is-active --quiet easy-doh && verify_dns_server "127.0.0.1"; then
                                 rm -f "${BIN_PATH}.prev"
                                 invalidate_core_ver_cache
@@ -2258,6 +2334,7 @@ update_self_and_core() {
                                 if [ -x "${BIN_PATH}.prev" ]; then
                                     mv -f "${BIN_PATH}.prev" "$BIN_PATH"
                                     systemctl restart easy-doh 2>/dev/null || true
+                                    wait_dns_port "127.0.0.1" || sleep 1
                                     echo -e "${GREEN}  -> 已自动回滚至 ${old_bin_ver} 并恢复服务！${PLAIN}"
                                 fi
                             fi
@@ -2340,9 +2417,15 @@ restore_backup_wizard() {
     chattr -i /etc/resolv.conf 2>/dev/null || true
     if tar --unlink-first -xzf "$chosen" -C / 2>/dev/null || tar -xzf "$chosen" -C / 2>/dev/null; then
         if [ -f "$CONF_FILE" ] && grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)' /etc/resolv.conf 2>/dev/null; then
-            systemctl enable easy-doh >/dev/null 2>&1 || true
-            systemctl restart easy-doh 2>/dev/null || true
-            wait_dns_port "127.0.0.1" || sleep 1
+            rm -f /etc/systemd/resolved.conf.d/99-native-dot.conf
+            if check_and_free_port_53; then
+                systemctl enable easy-doh >/dev/null 2>&1 || true
+                systemctl restart easy-doh 2>/dev/null || true
+                wait_dns_port "127.0.0.1" || sleep 1
+                if systemctl is-active --quiet easy-doh && [ ! -L /etc/resolv.conf ]; then
+                    chattr +i /etc/resolv.conf 2>/dev/null || true
+                fi
+            fi
         else
             systemctl stop easy-doh 2>/dev/null || true
             systemctl disable easy-doh 2>/dev/null || true
@@ -2477,12 +2560,15 @@ print_active_dns_panel() {
     local max_w=51
 
     if [ "$eng_mode" = "doh" ] && [ -f "$CONF_FILE" ]; then
-        local items=() u boot="" line="" item candidate suffix="" first=1
+        local items=() u boot_list=() b first_boot="" boot_cnt=0 line="" item candidate suffix="" boot_label="" first=1
         while IFS= read -r u; do
             [ -n "$u" ] && items+=("$(short_dns_host "$u")")
         done < <(get_yaml_list "upstream" "$CONF_FILE")
-        boot=$(get_yaml_list "bootstrap" "$CONF_FILE" | head -n1)
-        [ -n "$boot" ] && boot=$(short_dns_host "$boot")
+        while IFS= read -r b; do
+            [ -n "$b" ] && boot_list+=("$(short_dns_host "$b")")
+        done < <(get_yaml_list "bootstrap" "$CONF_FILE")
+        boot_cnt=${#boot_list[@]}
+        [ "$boot_cnt" -gt 0 ] && first_boot="${boot_list[0]}"
 
         if [ ${#items[@]} -eq 0 ]; then
             echo -e "${prefix}${GRAY}N/A${PLAIN}"
@@ -2508,7 +2594,13 @@ print_active_dns_panel() {
             fi
         done
 
-        [ -n "$boot" ] && suffix=" (Boot: ${boot})"
+        if [ "$boot_cnt" -gt 1 ]; then
+            suffix=" (Boot: ${first_boot} +$((boot_cnt - 1)))"
+            boot_label="Bootstrap: ${first_boot} +$((boot_cnt - 1))"
+        elif [ "$boot_cnt" -eq 1 ]; then
+            suffix=" (Boot: ${first_boot})"
+            boot_label="Bootstrap: ${first_boot}"
+        fi
         if [ $((${#line} + ${#suffix})) -le "$max_w" ]; then
             if [ "$first" -eq 1 ]; then
                 echo -e "${prefix}${GREEN}${line}${PLAIN}${GRAY}${suffix}${PLAIN}"
@@ -2521,7 +2613,7 @@ print_active_dns_panel() {
             else
                 echo -e "${indent}${GREEN}${line}${PLAIN}"
             fi
-            [ -n "$boot" ] && echo -e "${indent}${GRAY}Bootstrap: ${boot}${PLAIN}"
+            [ -n "$boot_label" ] && echo -e "${indent}${GRAY}${boot_label}${PLAIN}"
         fi
     elif [ "$eng_mode" = "dot" ]; then
         local dot_ips
