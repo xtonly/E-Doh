@@ -2329,26 +2329,31 @@ show_live_logs() {
                 j_scope=(-u easy-doh)
             fi
 
-            err_10m=$(journalctl "${j_scope[@]}" --since "10 minutes ago" --no-pager -o cat 2>/dev/null \
-                | grep -c 'ERROR' 2>/dev/null || true)
+            local logs_10m="" cancel_10m=0 cancel_note=""
+            logs_10m=$(journalctl "${j_scope[@]}" --since "10 minutes ago" --no-pager -o cat 2>/dev/null || true)
+            err_10m=$(printf '%s\n' "$logs_10m" | grep 'ERROR' | grep -cv 'context canceled' 2>/dev/null || true)
             [[ "$err_10m" =~ ^[0-9]+$ ]] || err_10m=0
+            cancel_10m=$(printf '%s\n' "$logs_10m" | grep 'ERROR' | grep -c 'context canceled' 2>/dev/null || true)
+            [[ "$cancel_10m" =~ ^[0-9]+$ ]] || cancel_10m=0
 
             local err_str="${GREEN}0 条${PLAIN}"
             [ "$err_10m" -gt 0 ] && err_str="${RED}${err_10m} 条${PLAIN}"
+            [ "$cancel_10m" -gt 0 ] && cancel_note=" ${GRAY}(竞速取消: ${cancel_10m} 条，属正常)${PLAIN}"
 
             echo -e "  运行状态 Status : ${GREEN}Active${PLAIN} (PID: ${CYAN}${pid:-未知}${PLAIN} | 配置: ${CYAN}v${conf_ver}${PLAIN})"
             echo -e "  启动时间 Since  : ${GRAY}${since:-未知}${PLAIN}"
-            echo -e "  近10分报错数    : ${err_str}"
+            echo -e "  近10分真实报错  : ${err_str}${cancel_note}"
             echo -e "${DIV_THIN}"
-            echo -e " ${CYAN}当前实例最近 1 小时日志 (最多 20 条):${PLAIN}"
+            echo -e " ${CYAN}当前实例最近 1 小时日志 (已过滤竞速取消，最多 20 条):${PLAIN}"
             echo -e "${DIV_THIN}"
 
-            cur_logs=$(journalctl "${j_scope[@]}" --since "1 hour ago" -n 20 --no-pager 2>/dev/null \
-                | grep -vE '^-- (No entries|Logs begin|Journal begins)' || true)
+            cur_logs=$(journalctl "${j_scope[@]}" --since "1 hour ago" --no-pager 2>/dev/null \
+                | grep -vE '^-- (No entries|Logs begin|Journal begins)|context canceled' \
+                | tail -n 20 || true)
             if [ -n "$cur_logs" ]; then
                 printf '%s\n' "$cur_logs"
             else
-                echo -e "${GREEN}  [OK] 当前运行实例 (PID: ${pid:-未知}) 最近 1 小时内无任何报错记录！${PLAIN}"
+                echo -e "${GREEN}  [OK] 当前运行实例 (PID: ${pid:-未知}) 最近 1 小时内无任何真实报错！${PLAIN}"
             fi
         else
             echo -e "  运行状态 Status : ${YELLOW}Stopped / Inactive (easy-doh 当前未运行)${PLAIN}"
